@@ -1,0 +1,797 @@
+// bartleby-wa is Bartleby's WhatsApp helper: an on-device WhatsApp linked device.
+//
+// It is to WhatsApp what the vendored imsg is to iMessage. It speaks newline-delimited JSON on
+// stdout, one event per line, and takes newline-delimited JSON commands on stdin in `serve`
+// mode. It writes everything it receives into messages.sqlite, which Bartleby reads read-only,
+// the way it reads chat.db.
+//
+// What it never does: send a read receipt (blue ticks), a typing indicator or an "online"
+// presence, or send anything Bartleby did not explicitly ask it to send. The delivery receipts
+// WhatsApp's protocol requires for an incoming message are the only traffic it originates on its
+// own.
+//
+// Read state is the person's own, and syncs both ways (Alex, 2026-11-07): a chat read on the
+// phone is recorded here, and `mark-read` sets WhatsApp's chat-level read flag, which only the
+// person's own devices see. It is an app-state change, never a receipt to the people in the chat.
+//
+// Spec: docs/whatsapp-spec.md.
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/mdp/qrterminal/v3"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waCompanionReg"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	"google.golang.org/protobuf/proto"
+	_ "modernc.org/sqlite"
+)
+
+// Version is the helper's own version. Bartleby's contract test asserts the bundled binary
+// reports the version build-app.sh names, the same way HelperContractTests does for imessage-cli.
+const Version = "0.1.0"
+
+// LinkedDeviceName is what the phone shows under Settings → Linked devices.
+const LinkedDeviceName = "Bartleby"
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout))
+}
+
+func run(args []string, stdin *os.File, stdout *os.File) int {
+	fs := flag.NewFlagSet("bartleby-wa", flag.ContinueOnError)
+	dir := fs.String("dir", defaultDir(), "directory holding session.sqlite and messages.sqlite")
+	limit := fs.Int("limit", 50, "rows to print for chats and messages")
+	out := NewEmitter(stdout)
+	rest, err := parseInterleaved(fs, args)
+	if err != nil {
+		return 2
+	}
+	if len(rest) == 0 {
+		out.Error("", "usage: bartleby-wa [--dir DIR] version|status|serve|send CHAT TEXT|mark-read CHAT|chats|messages CHAT|logout")
+		return 2
+	}
+	verb, verbArgs := rest[0], rest[1:]
+	if verb == "version" {
+		out.Emit(map[string]any{"event": "version", "version": Version})
+		return 0
+	}
+	if err := os.MkdirAll(*dir, 0o700); err != nil {
+		out.Error("", err.Error())
+		return 1
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	switch verb {
+	case "chats", "messages":
+		// Reads touch only messages.sqlite: no session, no network, no lock.
+		return readVerb(ctx, out, *dir, verb, verbArgs, *limit)
+	}
+
+	unlock, err := lockDir(*dir)
+	if err != nil {
+		out.Error("", err.Error())
+		return 1
+	}
+	defer unlock()
+
+	h, err := Open(ctx, *dir, out)
+	if err != nil {
+		out.Error("", err.Error())
+		return 1
+	}
+	defer h.Close()
+
+	switch verb {
+	case "status":
+		out.Emit(h.Status())
+		return 0
+	case "serve", "pair":
+		return h.Serve(ctx, stdin)
+	case "send":
+		if len(verbArgs) != 2 {
+			out.Error("", "usage: bartleby-wa send CHAT TEXT")
+			return 2
+		}
+		return h.SendOnce(ctx, verbArgs[0], verbArgs[1])
+	case "mark-read":
+		if len(verbArgs) != 1 {
+			out.Error("", "usage: bartleby-wa mark-read CHAT")
+			return 2
+		}
+		return h.MarkReadOnce(ctx, verbArgs[0])
+	case "logout":
+		return h.Logout(ctx)
+	}
+	out.Error("", "unknown verb: "+verb)
+	return 2
+}
+
+// parseInterleaved accepts flags before or after the verb ("chats --limit 10" and
+// "--limit 10 chats" mean the same). Everything after a bare "--" is positional, so a message
+// text that starts with a dash can still be sent.
+func parseInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
+	var positional []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		args = fs.Args()
+		if len(args) == 0 {
+			return positional, nil
+		}
+		if args[0] == "--" {
+			return append(positional, args[1:]...), nil
+		}
+		positional = append(positional, args[0])
+		args = args[1:]
+	}
+}
+
+func defaultDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "."
+	}
+	return filepath.Join(home, "Library", "Application Support", "Bartleby", "WhatsApp")
+}
+
+// Helper owns one linked device: its session keys, its connection, and its message store.
+type Helper struct {
+	out       *Emitter
+	container *sqlstore.Container
+	device    *store.Device
+	client    *whatsmeow.Client
+	messages  *MessageStore
+
+	ready     chan struct{}
+	readyOnce sync.Once
+	// caughtUp closes once WhatsApp has delivered what arrived while this device was offline.
+	caughtUp     chan struct{}
+	caughtUpOnce sync.Once
+	done         chan int
+	doneOnce     sync.Once
+	// mediaDir holds downloaded photos; mediaWake nudges the downloader when one is queued.
+	mediaDir  string
+	mediaWake chan struct{}
+	// onDemand receives a signal when the phone answers a backfill's history request.
+	onDemand chan struct{}
+}
+
+func Open(ctx context.Context, dir string, out *Emitter) (*Helper, error) {
+	store.SetOSInfo(LinkedDeviceName, [3]uint32{0, 1, 0})
+	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_DESKTOP.Enum()
+	// Ask the phone for a modest backlog at pairing time, not years of it.
+	store.DeviceProps.RequireFullSync = proto.Bool(false)
+
+	container, err := sqlstore.New(ctx, "sqlite", sqliteDSN(filepath.Join(dir, "session.sqlite")), nil)
+	if err != nil {
+		return nil, fmt.Errorf("open session store: %w", err)
+	}
+	device, err := container.GetFirstDevice(ctx)
+	if err != nil {
+		_ = container.Close()
+		return nil, fmt.Errorf("load device: %w", err)
+	}
+	messages, err := OpenMessageStore(filepath.Join(dir, "messages.sqlite"))
+	if err != nil {
+		_ = container.Close()
+		return nil, err
+	}
+	h := &Helper{
+		out: out, container: container, device: device, messages: messages,
+		ready: make(chan struct{}), caughtUp: make(chan struct{}), done: make(chan int, 1),
+		mediaDir: filepath.Join(dir, "media"), mediaWake: make(chan struct{}, 1),
+		onDemand: make(chan struct{}, 1),
+	}
+	h.client = whatsmeow.NewClient(device, nil)
+	h.client.AddEventHandler(h.handle)
+	return h, nil
+}
+
+func (h *Helper) Close() {
+	h.client.Disconnect()
+	_ = h.messages.Close()
+	_ = h.container.Close()
+}
+
+func (h *Helper) Status() map[string]any {
+	status := map[string]any{"event": "status", "paired": h.device.ID != nil, "version": Version}
+	if h.device.ID != nil {
+		status["jid"] = h.device.ID.ToNonAD().String()
+		status["push_name"] = h.device.PushName
+	}
+	return status
+}
+
+func (h *Helper) finish(code int) {
+	h.doneOnce.Do(func() { h.done <- code })
+}
+
+// Serve pairs if needed, connects, persists everything that arrives, and runs commands from
+// stdin until stdin closes (Bartleby quit) or the session ends.
+func (h *Helper) Serve(ctx context.Context, stdin *os.File) int {
+	if err := h.connect(ctx); err != nil {
+		h.out.Error("", err.Error())
+		return 1
+	}
+	go h.readCommands(ctx, stdin)
+	go h.downloadMedia(ctx)
+	go h.backfillPhotos(ctx)
+	select {
+	case <-ctx.Done():
+		return 0
+	case code := <-h.done:
+		return code
+	}
+}
+
+func (h *Helper) connect(ctx context.Context) error {
+	if h.device.ID != nil {
+		return h.client.ConnectContext(ctx)
+	}
+	qr, err := h.client.GetQRChannel(ctx)
+	if err != nil {
+		return err
+	}
+	if err := h.client.ConnectContext(ctx); err != nil {
+		return err
+	}
+	go func() {
+		for item := range qr {
+			switch item.Event {
+			case whatsmeow.QRChannelEventCode:
+				h.out.Emit(map[string]any{"event": "qr", "code": item.Code, "expires_in_s": int(item.Timeout.Seconds())})
+				drawQR(item.Code)
+			case whatsmeow.QRChannelSuccess.Event:
+				// The paired event itself comes from events.PairSuccess.
+			case whatsmeow.QRChannelEventError:
+				h.out.Emit(map[string]any{"event": "pair_failed", "reason": errString(item.Error)})
+				h.finish(1)
+			default:
+				h.out.Emit(map[string]any{"event": "pair_failed", "reason": item.Event})
+				h.finish(1)
+			}
+		}
+	}()
+	return nil
+}
+
+// Command is one line of stdin in serve mode.
+type Command struct {
+	ID   string `json:"id"`
+	Cmd  string `json:"cmd"`
+	Chat string `json:"chat,omitempty"`
+	Text string `json:"text,omitempty"`
+}
+
+func (h *Helper) readCommands(ctx context.Context, stdin *os.File) {
+	scanner := bufio.NewScanner(stdin)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var cmd Command
+		if err := json.Unmarshal([]byte(line), &cmd); err != nil {
+			h.out.Error("", "unreadable command: "+err.Error())
+			continue
+		}
+		switch cmd.Cmd {
+		case "send":
+			h.out.Emit(h.send(ctx, cmd.ID, cmd.Chat, cmd.Text))
+		case "mark-read":
+			h.out.Emit(h.markRead(ctx, cmd.ID, cmd.Chat))
+		case "status":
+			status := h.Status()
+			status["id"] = cmd.ID
+			status["connected"] = h.client.IsConnected()
+			h.out.Emit(status)
+		case "logout":
+			h.finish(h.Logout(ctx))
+			return
+		default:
+			h.out.Emit(map[string]any{"event": "result", "id": cmd.ID, "ok": false, "error": "unknown command: " + cmd.Cmd})
+		}
+	}
+	// stdin closed: Bartleby quit or relaunched. Disconnect cleanly so the next process starts
+	// from a session that was never cut off mid-write.
+	h.finish(0)
+}
+
+// SendOnce is the one-shot verb, for testing from a terminal. It refuses while a serve process
+// holds the lock, because two connections with one session kick each other off.
+func (h *Helper) SendOnce(ctx context.Context, chat, text string) int {
+	if h.device.ID == nil {
+		h.out.Error("", "not paired: run serve first and scan the code")
+		return 1
+	}
+	if err := h.client.ConnectContext(ctx); err != nil {
+		h.out.Error("", err.Error())
+		return 1
+	}
+	select {
+	case <-h.ready:
+	case <-time.After(30 * time.Second):
+		h.out.Error("", "timed out waiting for WhatsApp to connect")
+		return 1
+	}
+	result := h.send(ctx, "", chat, text)
+	h.out.Emit(result)
+	if ok, _ := result["ok"].(bool); ok {
+		return 0
+	}
+	return 1
+}
+
+// MarkReadOnce is the one-shot mark-read verb, for testing from a terminal. It also reports the
+// account's read-receipt privacy setting, which decides nothing here (no receipt is sent either
+// way) but is what a live test needs to know.
+func (h *Helper) MarkReadOnce(ctx context.Context, chat string) int {
+	if h.device.ID == nil {
+		h.out.Error("", "not paired: run serve first and scan the code")
+		return 1
+	}
+	if err := h.client.ConnectContext(ctx); err != nil {
+		h.out.Error("", err.Error())
+		return 1
+	}
+	select {
+	case <-h.ready:
+	case <-time.After(30 * time.Second):
+		h.out.Error("", "timed out waiting for WhatsApp to connect")
+		return 1
+	}
+	// A session that was offline has backlog to receive first; marking before it lands would
+	// mark read only through an older message.
+	select {
+	case <-h.caughtUp:
+	case <-time.After(20 * time.Second):
+	}
+	result := h.markRead(ctx, "", chat)
+	result["read_receipts_privacy"] = string(h.client.GetPrivacySettings(ctx).ReadReceipts)
+	h.out.Emit(result)
+	// Give the app-state patch a moment to be acknowledged before the connection closes.
+	time.Sleep(2 * time.Second)
+	if ok, _ := result["ok"].(bool); ok {
+		return 0
+	}
+	return 1
+}
+
+// markRead sets WhatsApp's chat-level read flag through the chat's newest stored message. It is
+// an app-state mutation that syncs to the person's own devices; it is not a read receipt, and the
+// people in the chat see nothing.
+func (h *Helper) markRead(ctx context.Context, id, chat string) map[string]any {
+	result := map[string]any{"event": "result", "id": id, "ok": false}
+	to, err := ParseChat(chat)
+	if err != nil {
+		result["error"] = err.Error()
+		return result
+	}
+	latest, found, err := h.messages.LatestMessage(ctx, to.String())
+	if err != nil {
+		result["error"] = err.Error()
+		return result
+	}
+	if !found {
+		result["error"] = "no messages stored for this chat"
+		return result
+	}
+	key := &waCommon.MessageKey{
+		RemoteJID: proto.String(to.String()), FromMe: proto.Bool(latest.FromMe), ID: proto.String(latest.ID),
+	}
+	if to.Server == types.GroupServer && !latest.FromMe && latest.SenderJID != "" {
+		key.Participant = proto.String(latest.SenderJID)
+	}
+	patch := appstate.BuildMarkChatAsRead(to, true, time.UnixMilli(latest.Timestamp), key)
+	if err := h.client.SendAppState(ctx, patch); err != nil {
+		result["error"] = err.Error()
+		return result
+	}
+	state, err := h.messages.MarkRead(ctx, to.String(), latest.Timestamp)
+	if err != nil {
+		h.out.Error(id, "marked read, but not stored: "+err.Error())
+	}
+	result["ok"] = true
+	result["chat"] = to.String()
+	result["read_state"] = state
+	return result
+}
+
+// recordRead stores a read that happened on another of the person's devices and tells Bartleby.
+func (h *Helper) recordRead(ctx context.Context, chat string, through int64) {
+	state, err := h.messages.MarkRead(ctx, chat, through)
+	if err != nil {
+		h.out.Error("", "store read state: "+err.Error())
+		return
+	}
+	h.out.Emit(map[string]any{"event": "read_state", "read_state": state})
+}
+
+func (h *Helper) send(ctx context.Context, id, chat, text string) map[string]any {
+	result := map[string]any{"event": "result", "id": id, "ok": false}
+	to, err := ParseChat(chat)
+	if err != nil {
+		result["error"] = err.Error()
+		return result
+	}
+	if strings.TrimSpace(text) == "" {
+		result["error"] = "empty message"
+		return result
+	}
+	resp, err := h.client.SendMessage(ctx, to, &waE2E.Message{Conversation: proto.String(text)})
+	if err != nil {
+		result["error"] = err.Error()
+		return result
+	}
+	own := h.ownJID()
+	m := Message{
+		ChatJID: to.String(), ID: resp.ID, SenderJID: own, FromMe: true,
+		Timestamp: millis(resp.Timestamp), Kind: "text", Text: text,
+	}
+	if _, err := h.messages.Put(ctx, m, to.Server == types.GroupServer); err != nil {
+		h.out.Error(id, "sent, but not stored: "+err.Error())
+	}
+	result["ok"] = true
+	result["message_id"] = resp.ID
+	result["timestamp_ms"] = m.Timestamp
+	result["chat"] = m.ChatJID
+	return result
+}
+
+func (h *Helper) Logout(ctx context.Context) int {
+	if h.device.ID == nil {
+		h.out.Emit(map[string]any{"event": "logged_out", "reason": "not paired"})
+		return 0
+	}
+	if !h.client.IsConnected() {
+		if err := h.client.ConnectContext(ctx); err != nil {
+			h.out.Error("", err.Error())
+			return 1
+		}
+	}
+	if err := h.client.Logout(ctx); err != nil {
+		h.out.Error("", err.Error())
+		return 1
+	}
+	h.out.Emit(map[string]any{"event": "logged_out", "reason": "requested"})
+	return 0
+}
+
+func (h *Helper) ownJID() string {
+	if h.device.ID == nil {
+		return ""
+	}
+	return h.device.ID.ToNonAD().String()
+}
+
+func (h *Helper) handle(raw any) {
+	ctx := context.Background()
+	switch evt := raw.(type) {
+	case *events.PairSuccess:
+		h.out.Emit(map[string]any{"event": "paired", "jid": evt.ID.ToNonAD().String(), "platform": evt.Platform})
+	case *events.Connected:
+		h.readyOnce.Do(func() { close(h.ready) })
+		h.out.Emit(map[string]any{"event": "connected", "jid": h.ownJID()})
+		go h.copyContactNames(ctx)
+	case *events.OfflineSyncCompleted:
+		h.caughtUpOnce.Do(func() { close(h.caughtUp) })
+		h.out.Emit(map[string]any{"event": "caught_up", "count": evt.Count})
+	case *events.Disconnected:
+		h.out.Emit(map[string]any{"event": "disconnected"})
+	case *events.KeepAliveTimeout:
+		h.out.Emit(map[string]any{"event": "keepalive_timeout", "errors": evt.ErrorCount})
+	case *events.LoggedOut:
+		h.out.Emit(map[string]any{"event": "logged_out", "reason": fmt.Sprint(evt.Reason)})
+		h.finish(3)
+	case *events.StreamReplaced:
+		h.out.Emit(map[string]any{"event": "stream_replaced"})
+		h.finish(4)
+	case *events.TemporaryBan:
+		h.out.Emit(map[string]any{"event": "temporary_ban", "reason": evt.String()})
+		h.finish(5)
+	case *events.ClientOutdated:
+		h.out.Emit(map[string]any{"event": "client_outdated"})
+		h.finish(6)
+	case *events.PushName:
+		_ = h.messages.SetPushName(ctx, evt.JID.ToNonAD().String(), evt.NewPushName)
+	case *events.Message:
+		if !evt.Info.IsFromMe {
+			_ = h.messages.SetPushName(ctx, evt.Info.Sender.ToNonAD().String(), evt.Info.PushName)
+		}
+		if m, ok := h.record(ctx, evt); ok {
+			h.out.Emit(map[string]any{"event": "message", "message": m})
+		}
+	case *events.HistorySync:
+		h.recordHistory(ctx, evt)
+		if evt.Data.GetSyncType() == waHistorySync.HistorySync_ON_DEMAND {
+			select {
+			case h.onDemand <- struct{}{}:
+			default:
+			}
+		}
+	case *events.MediaRetry:
+		h.mediaRetried(ctx, evt)
+	case *events.MarkChatAsRead:
+		chat := evt.JID.ToNonAD().String()
+		if evt.Action.GetRead() {
+			through := evt.Action.GetMessageRange().GetLastMessageTimestamp() * 1000
+			if through == 0 {
+				through = millis(evt.Timestamp)
+			}
+			h.recordRead(ctx, chat, through)
+		} else if state, err := h.messages.MarkUnread(ctx, chat); err == nil {
+			h.out.Emit(map[string]any{"event": "read_state", "read_state": state})
+		}
+	case *events.Receipt:
+		// A read receipt from the person's own account means they read these messages on
+		// another of their devices.
+		if evt.IsFromMe && (evt.Type == types.ReceiptTypeRead || evt.Type == types.ReceiptTypeReadSelf) {
+			chat := evt.Chat.ToNonAD().String()
+			through := int64(0)
+			for _, id := range evt.MessageIDs {
+				if t, ok := h.messages.MessageTime(ctx, chat, id); ok && t > through {
+					through = t
+				}
+			}
+			if through == 0 {
+				through = millis(evt.Timestamp)
+			}
+			h.recordRead(ctx, chat, through)
+			return
+		}
+		if evt.Type == types.ReceiptTypeDelivered || evt.Type == types.ReceiptTypeRead {
+			ids := make([]string, len(evt.MessageIDs))
+			copy(ids, evt.MessageIDs)
+			h.out.Emit(map[string]any{
+				"event": "receipt", "chat": evt.Chat.String(), "ids": ids,
+				"type": receiptName(evt.Type), "timestamp_ms": millis(evt.Timestamp),
+			})
+		}
+	}
+}
+
+// copyContactNames copies the names whatsmeow already knows (the phone's address-book name,
+// else the person's own WhatsApp name) into messages.sqlite, so a one-to-one chat has a name
+// even when the history sync carried none for it.
+func (h *Helper) copyContactNames(ctx context.Context) {
+	contacts, err := h.device.Contacts.GetAllContacts(ctx)
+	if err != nil {
+		h.out.Error("", "read contact names: "+err.Error())
+		return
+	}
+	for jid, c := range contacts {
+		name := c.FullName
+		if name == "" {
+			name = c.PushName
+		}
+		_ = h.messages.SetPushName(ctx, jid.ToNonAD().String(), name)
+	}
+}
+
+// record stores a live or replayed message and reports whether it was new.
+func (h *Helper) record(ctx context.Context, evt *events.Message) (Message, bool) {
+	content, id := evt.Message, evt.Info.ID
+	// A live edit arrives as a protocol message naming the original. Store the new text over the
+	// original row; Put keeps that row's own timestamp, so an edit never moves a message.
+	if p := content.GetProtocolMessage(); p.GetType() == waE2E.ProtocolMessage_MESSAGE_EDIT && p.GetEditedMessage() != nil {
+		content, id = p.GetEditedMessage(), p.GetKey().GetID()
+	}
+	kind, text, ok := Summarize(content)
+	if !ok || id == "" {
+		return Message{}, false
+	}
+	m := Message{
+		ChatJID: evt.Info.Chat.ToNonAD().String(), ID: id,
+		SenderJID: evt.Info.Sender.ToNonAD().String(), FromMe: evt.Info.IsFromMe,
+		Timestamp: millis(evt.Info.Timestamp), Kind: kind, Text: text, PushName: evt.Info.PushName,
+		TargetID: ReactionTarget(content),
+	}
+	isNew, err := h.messages.Put(ctx, m, evt.Info.IsGroup)
+	if err != nil {
+		h.out.Error("", "store message: "+err.Error())
+		return m, false
+	}
+	h.keepMedia(ctx, m, content)
+	return m, isNew
+}
+
+func (h *Helper) recordHistory(ctx context.Context, evt *events.HistorySync) {
+	conversations, stored := 0, 0
+	for _, p := range evt.Data.GetPushnames() {
+		if jid, err := types.ParseJID(p.GetID()); err == nil {
+			_ = h.messages.SetPushName(ctx, jid.ToNonAD().String(), p.GetPushname())
+		}
+	}
+	for _, conv := range evt.Data.GetConversations() {
+		chat, err := types.ParseJID(conv.GetID())
+		if err != nil {
+			continue
+		}
+		conversations++
+		_ = h.messages.SetChatName(ctx, chat.String(), conv.GetName(), chat.Server == types.GroupServer)
+		for _, hm := range conv.GetMessages() {
+			parsed, err := h.client.ParseWebMessage(chat, hm.GetMessage())
+			if err != nil {
+				continue
+			}
+			if _, isNew := h.record(ctx, parsed); isNew {
+				stored++
+			}
+		}
+		// The phone says how many messages the person hasn't read. Zero means the chat is read
+		// through its newest message; "Mark as unread" keeps it unread regardless.
+		jid := chat.ToNonAD().String()
+		if evt.Data.GetSyncType() == waHistorySync.HistorySync_ON_DEMAND {
+			// A backfill's answer is old messages, not the chat's state now: it carries no
+			// unread count, and reading one as zero would mark the chat read.
+			continue
+		}
+		if conv.GetMarkedAsUnread() {
+			_, _ = h.messages.MarkUnread(ctx, jid)
+		} else if conv.GetUnreadCount() == 0 {
+			if latest, found, err := h.messages.LatestMessage(ctx, jid); err == nil && found {
+				_, _ = h.messages.MarkRead(ctx, jid, latest.Timestamp)
+			}
+		}
+	}
+	h.out.Emit(map[string]any{
+		"event": "history_sync", "sync_type": evt.Data.GetSyncType().String(),
+		"conversations": conversations, "new_messages": stored, "progress": evt.Data.GetProgress(),
+	})
+}
+
+func readVerb(ctx context.Context, out *Emitter, dir, verb string, args []string, limit int) int {
+	messages, err := OpenMessageStore(filepath.Join(dir, "messages.sqlite"))
+	if err != nil {
+		out.Error("", err.Error())
+		return 1
+	}
+	defer messages.Close()
+	if verb == "chats" {
+		chats, err := messages.Chats(ctx, limit)
+		if err != nil {
+			out.Error("", err.Error())
+			return 1
+		}
+		for _, c := range chats {
+			out.Emit(map[string]any{"event": "chat", "chat": c})
+		}
+		return 0
+	}
+	if len(args) != 1 {
+		out.Error("", "usage: bartleby-wa messages CHAT")
+		return 2
+	}
+	chat, err := ParseChat(args[0])
+	if err != nil {
+		out.Error("", err.Error())
+		return 2
+	}
+	rows, err := messages.Messages(ctx, chat.String(), limit)
+	if err != nil {
+		out.Error("", err.Error())
+		return 1
+	}
+	for _, m := range rows {
+		out.Emit(map[string]any{"event": "message", "message": m})
+	}
+	return 0
+}
+
+// ParseChat accepts a full JID ("15125550100@s.whatsapp.net", "1203…@g.us") or a phone number
+// in any common format ("+1 (512) 555-0100"), which becomes a one-to-one chat.
+func ParseChat(chat string) (types.JID, error) {
+	chat = strings.TrimSpace(chat)
+	if chat == "" {
+		return types.JID{}, errors.New("no chat given")
+	}
+	if strings.Contains(chat, "@") {
+		jid, err := types.ParseJID(chat)
+		if err != nil {
+			return types.JID{}, fmt.Errorf("not a WhatsApp chat: %q", chat)
+		}
+		return jid.ToNonAD(), nil
+	}
+	var digits strings.Builder
+	for _, r := range chat {
+		switch {
+		case r >= '0' && r <= '9':
+			digits.WriteRune(r)
+		case r == '+' || r == ' ' || r == '-' || r == '(' || r == ')' || r == '.':
+		default:
+			return types.JID{}, fmt.Errorf("not a phone number: %q", chat)
+		}
+	}
+	if n := digits.Len(); n < 7 || n > 15 {
+		return types.JID{}, fmt.Errorf("not a phone number: %q", chat)
+	}
+	return types.NewJID(digits.String(), types.DefaultUserServer), nil
+}
+
+func receiptName(t types.ReceiptType) string {
+	if t == types.ReceiptTypeRead {
+		return "read"
+	}
+	return "delivered"
+}
+
+// drawQR prints the pairing code as a scannable QR on stderr, but only when stderr is a
+// terminal, so a person testing from Terminal can scan it directly. Bartleby reads stdout
+// and renders its own.
+func drawQR(code string) {
+	if info, err := os.Stderr.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
+		qrterminal.GenerateHalfBlock(code, qrterminal.L, os.Stderr)
+	}
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// Emitter writes one JSON object per line. Event handlers run on whatsmeow's goroutines, so
+// every write takes the lock.
+type Emitter struct {
+	mu  sync.Mutex
+	enc *json.Encoder
+}
+
+func NewEmitter(f *os.File) *Emitter {
+	enc := json.NewEncoder(f)
+	enc.SetEscapeHTML(false)
+	return &Emitter{enc: enc}
+}
+
+func (e *Emitter) Emit(v any) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_ = e.enc.Encode(v)
+}
+
+func (e *Emitter) Error(id, message string) {
+	e.Emit(map[string]any{"event": "error", "id": id, "error": message})
+}
+
+// lockDir makes sure only one process holds a session at a time. A second connection with the
+// same keys makes WhatsApp drop the first ("stream replaced").
+func lockDir(dir string) (func(), error) {
+	f, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, errors.New("another WhatsApp helper is already running for this account")
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}

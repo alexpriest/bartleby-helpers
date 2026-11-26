@@ -1,0 +1,635 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+	"time"
+
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"google.golang.org/protobuf/reflect/protoreflect"
+)
+
+// MessageStore is the helper-owned copy of the person's WhatsApp history.
+//
+// It plays the part chat.db plays for iMessage: the helper is its only writer, and Bartleby
+// reads it read-only. WhatsApp keeps no history on a linked device beyond what the phone
+// sends at pairing time and what arrives afterwards, so if this file is lost the history in
+// it is lost too, until the next history sync.
+type MessageStore struct {
+	db *sql.DB
+}
+
+const messageSchema = `
+CREATE TABLE IF NOT EXISTS chat (
+	jid             TEXT PRIMARY KEY,
+	name            TEXT NOT NULL DEFAULT '',
+	is_group        INTEGER NOT NULL DEFAULT 0,
+	last_message_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS message (
+	chat_jid   TEXT NOT NULL,
+	id         TEXT NOT NULL,
+	sender_jid TEXT NOT NULL DEFAULT '',
+	from_me    INTEGER NOT NULL DEFAULT 0,
+	timestamp  INTEGER NOT NULL,
+	kind       TEXT NOT NULL,
+	text       TEXT NOT NULL DEFAULT '',
+	push_name  TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (chat_jid, id)
+);
+CREATE INDEX IF NOT EXISTS message_chat_time ON message (chat_jid, timestamp);
+CREATE TABLE IF NOT EXISTS contact (
+	jid       TEXT PRIMARY KEY,
+	push_name TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS meta (
+	key   TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '1');
+`
+
+func OpenMessageStore(path string) (*MessageStore, error) {
+	db, err := sql.Open("sqlite", sqliteDSN(path))
+	if err != nil {
+		return nil, fmt.Errorf("open message store: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(messageSchema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("create message schema: %w", err)
+	}
+	if err := migrateReadState(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("add read state: %w", err)
+	}
+	if err := migrateReactionTargets(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("add reaction targets: %w", err)
+	}
+	if err := migrateMedia(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("add media columns: %w", err)
+	}
+	return &MessageStore{db: db}, nil
+}
+
+// migrateReadState adds schema 2's read-state columns to a store made by schema 1.
+//
+// read_through is the newest instant (ms) the person has read the chat through, on any of their
+// devices. marked_unread is WhatsApp's "Mark as unread" flag: it keeps a chat unread even when
+// read_through covers its newest message. Both are the person's own state; neither is a read
+// receipt, and nothing here is ever sent to the people in the chat.
+func migrateReadState(db *sql.DB) error {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info('chat')`)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		have[name] = true
+	}
+	_ = rows.Close()
+	for _, col := range []string{"read_through", "marked_unread"} {
+		if have[col] {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE chat ADD COLUMN ` + col + ` INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	_, err = db.Exec(`UPDATE meta SET value = '2' WHERE key = 'schema_version'`)
+	return err
+}
+
+// migrateReactionTargets adds schema 3's target_id: for a reaction row, the ID of the message it
+// reacts to, so Bartleby can show it on that message instead of as a bubble of its own (ANT-1168).
+// Reaction rows stored by schema 2 have no target and stay hidden; nothing can recover one.
+func migrateReactionTargets(db *sql.DB) error {
+	var have int
+	if err := db.QueryRow(
+		`SELECT COUNT(*) FROM pragma_table_info('message') WHERE name = 'target_id'`).Scan(&have); err != nil {
+		return err
+	}
+	if have == 0 {
+		if _, err := db.Exec(`ALTER TABLE message ADD COLUMN target_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS message_chat_target ON message (chat_jid, target_id)`); err != nil {
+		return err
+	}
+	_, err := db.Exec(`UPDATE meta SET value = '3' WHERE key = 'schema_version'`)
+	return err
+}
+
+// migrateMedia adds schema 4's media columns. media_proto is the photo's ImageMessage as WhatsApp
+// sent it: the URL, key and hashes the download needs, and nothing else. media_state is empty for a
+// row with no media, 'pending' while it waits for the downloader, 'stored' for a photo kept but
+// not fetched (too old to queue), 'done' once media_path names the file, and 'failed' when
+// WhatsApp no longer has it or three tries failed. Photos stored by schema 3 kept no proto, so
+// they stay labels; nothing can recover one but a fresh history sync.
+func migrateMedia(db *sql.DB) error {
+	have := map[string]bool{}
+	rows, err := db.Query(`SELECT name FROM pragma_table_info('message')`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		have[name] = true
+	}
+	_ = rows.Close()
+	columns := []struct{ name, decl string }{
+		{"media_proto", "BLOB"},
+		{"media_mime", "TEXT NOT NULL DEFAULT ''"},
+		{"media_path", "TEXT NOT NULL DEFAULT ''"},
+		{"media_state", "TEXT NOT NULL DEFAULT ''"},
+		{"media_attempts", "INTEGER NOT NULL DEFAULT 0"},
+		{"media_retried", "INTEGER NOT NULL DEFAULT 0"},
+	}
+	for _, c := range columns {
+		if have[c.name] {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE message ADD COLUMN ` + c.name + ` ` + c.decl); err != nil {
+			return err
+		}
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS message_media_state ON message (media_state, timestamp)`); err != nil {
+		return err
+	}
+	_, err = db.Exec(`UPDATE meta SET value = '4' WHERE key = 'schema_version'`)
+	return err
+}
+
+// MediaQueueWindow is how far back a photo is queued for download. WhatsApp's servers drop media
+// after a few weeks, so an older photo from a history sync would only fail, and the first link
+// would spend its time on them.
+const MediaQueueWindow = 90 * 24 * time.Hour
+
+// PutMedia keeps a photo's download details. A photo already downloaded keeps its file; an edit
+// that replays the row does not queue it again.
+func (s *MessageStore) PutMedia(ctx context.Context, chat, id string, proto []byte, mime string, queue bool) error {
+	state := "stored"
+	if queue {
+		state = "pending"
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE message SET media_proto = ?, media_mime = ?,
+			media_state = CASE WHEN media_state IN ('done', 'failed', 'retrying') THEN media_state ELSE ? END
+		WHERE chat_jid = ? AND id = ?`, proto, mime, state, chat, id)
+	return err
+}
+
+// PendingMedia is one photo waiting for the downloader, newest first, so what the person is
+// looking at lands before the backlog.
+type PendingMedia struct {
+	ChatJID  string
+	ID       string
+	Proto    []byte
+	Mime     string
+	Attempts int
+}
+
+func (s *MessageStore) PendingMedia(ctx context.Context, limit int) ([]PendingMedia, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT chat_jid, id, media_proto, media_mime, media_attempts FROM message
+		WHERE media_state = 'pending' ORDER BY timestamp DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PendingMedia
+	for rows.Next() {
+		var p PendingMedia
+		if err := rows.Scan(&p.ChatJID, &p.ID, &p.Proto, &p.Mime, &p.Attempts); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// MediaDone records the file a photo was saved to.
+func (s *MessageStore) MediaDone(ctx context.Context, chat, id, path string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE message SET media_path = ?, media_state = 'done' WHERE chat_jid = ? AND id = ?`,
+		path, chat, id)
+	return err
+}
+
+// MediaFailed counts a failed try. A permanent failure (WhatsApp no longer has the file) and the
+// third failure of any kind stop the retries.
+func (s *MessageStore) MediaFailed(ctx context.Context, chat, id string, permanent bool) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE message SET media_attempts = media_attempts + 1,
+			media_state = CASE WHEN ? OR media_attempts + 1 >= 3 THEN 'failed' ELSE media_state END
+		WHERE chat_jid = ? AND id = ?`, permanent, chat, id)
+	return err
+}
+
+// MissingPhoto is a photo row stored without download details: one written before schema 4, or
+// one whose history sync carried none. A backfill asks the phone to send its history again.
+type MissingPhoto struct {
+	ChatJID   string
+	ID        string
+	Timestamp int64
+}
+
+// MissingPhotos lists photos with no download details at or after since, newest first.
+func (s *MessageStore) MissingPhotos(ctx context.Context, since int64) ([]MissingPhoto, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT chat_jid, id, timestamp FROM message
+		WHERE kind = 'image' AND media_proto IS NULL AND timestamp >= ?
+		ORDER BY timestamp DESC`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MissingPhoto
+	for rows.Next() {
+		var m MissingPhoto
+		if err := rows.Scan(&m.ChatJID, &m.ID, &m.Timestamp); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// MessageAfter is the oldest stored message in a chat newer than the instant: the anchor a
+// history request names, since the phone sends what came before it.
+func (s *MessageStore) MessageAfter(ctx context.Context, chat string, after int64) (Message, bool, error) {
+	var m Message
+	var fromMe int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT chat_jid, id, sender_jid, from_me, timestamp FROM message
+		WHERE chat_jid = ? AND timestamp > ? ORDER BY timestamp ASC LIMIT 1`, chat, after).
+		Scan(&m.ChatJID, &m.ID, &m.SenderJID, &fromMe, &m.Timestamp)
+	if err == sql.ErrNoRows {
+		return Message{}, false, nil
+	}
+	m.FromMe = fromMe != 0
+	return m, err == nil, err
+}
+
+// RetryCandidate is a photo WhatsApp no longer has, with what a re-upload request needs.
+type RetryCandidate struct {
+	ChatJID   string
+	ID        string
+	SenderJID string
+	FromMe    bool
+	Proto     []byte
+	Mime      string
+}
+
+// MarkMediaRetrying records that a re-upload was asked for, once per photo, ever.
+func (s *MessageStore) MarkMediaRetrying(ctx context.Context, chat, id string) (RetryCandidate, bool, error) {
+	var c RetryCandidate
+	var fromMe, retried int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT chat_jid, id, sender_jid, from_me, media_proto, media_mime, media_retried FROM message
+		WHERE chat_jid = ? AND id = ?`, chat, id).Scan(&c.ChatJID, &c.ID, &c.SenderJID, &fromMe, &c.Proto, &c.Mime, &retried)
+	if err != nil || retried != 0 || len(c.Proto) == 0 {
+		return c, false, err
+	}
+	c.FromMe = fromMe != 0
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE message SET media_retried = 1, media_state = 'retrying' WHERE chat_jid = ? AND id = ?`, chat, id)
+	return c, err == nil, err
+}
+
+// MediaProto is a row's stored download details and the MIME type that says which kind they are.
+func (s *MessageStore) MediaProto(ctx context.Context, chat, id string) ([]byte, string, error) {
+	var raw []byte
+	var mime string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT media_proto, media_mime FROM message WHERE chat_jid = ? AND id = ?`, chat, id).Scan(&raw, &mime)
+	return raw, mime, err
+}
+
+// Requeue stores refreshed download details (a re-uploaded photo's new path) and queues it again
+// with a fresh count of tries.
+func (s *MessageStore) Requeue(ctx context.Context, chat, id string, proto []byte) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE message SET media_proto = ?, media_state = 'pending', media_attempts = 0
+		WHERE chat_jid = ? AND id = ?`, proto, chat, id)
+	return err
+}
+
+// MediaState is a row's media state and file, for tests and the read verbs.
+func (s *MessageStore) MediaState(ctx context.Context, chat, id string) (state, path string, err error) {
+	err = s.db.QueryRowContext(ctx,
+		`SELECT media_state, media_path FROM message WHERE chat_jid = ? AND id = ?`, chat, id).Scan(&state, &path)
+	return state, path, err
+}
+
+// ReadState is a chat's read state as the person's own devices agree on it.
+type ReadState struct {
+	ChatJID      string `json:"chat"`
+	ReadThrough  int64  `json:"read_through_ms"`
+	MarkedUnread bool   `json:"marked_unread"`
+}
+
+// MarkRead records that the chat was read through the given instant. read_through only moves
+// forward, and reading a chat clears "Mark as unread", as it does on the phone.
+func (s *MessageStore) MarkRead(ctx context.Context, chat string, through int64) (ReadState, error) {
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO chat (jid, read_through, marked_unread) VALUES (?, ?, 0)
+		ON CONFLICT (jid) DO UPDATE SET
+			read_through = MAX(chat.read_through, excluded.read_through), marked_unread = 0`,
+		chat, through); err != nil {
+		return ReadState{}, err
+	}
+	return s.ReadState(ctx, chat)
+}
+
+// MarkUnread records the phone's "Mark as unread". read_through stays where it was.
+func (s *MessageStore) MarkUnread(ctx context.Context, chat string) (ReadState, error) {
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO chat (jid, marked_unread) VALUES (?, 1)
+		ON CONFLICT (jid) DO UPDATE SET marked_unread = 1`, chat); err != nil {
+		return ReadState{}, err
+	}
+	return s.ReadState(ctx, chat)
+}
+
+func (s *MessageStore) ReadState(ctx context.Context, chat string) (ReadState, error) {
+	r := ReadState{ChatJID: chat}
+	var unread int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT read_through, marked_unread FROM chat WHERE jid = ?`, chat).Scan(&r.ReadThrough, &unread)
+	r.MarkedUnread = unread != 0
+	return r, err
+}
+
+// LatestMessage is the newest stored message in a chat: what a mark-read names as the point it
+// read through.
+func (s *MessageStore) LatestMessage(ctx context.Context, chat string) (Message, bool, error) {
+	rows, err := s.Messages(ctx, chat, 1)
+	if err != nil || len(rows) == 0 {
+		return Message{}, false, err
+	}
+	return rows[0], true, nil
+}
+
+// MessageTime is a stored message's instant, for a receipt that names messages by ID.
+func (s *MessageStore) MessageTime(ctx context.Context, chat, id string) (int64, bool) {
+	var t int64
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT timestamp FROM message WHERE chat_jid = ? AND id = ?`, chat, id).Scan(&t); err != nil {
+		return 0, false
+	}
+	return t, true
+}
+
+func (s *MessageStore) Close() error { return s.db.Close() }
+
+// Message is one row as the helper stores it and as it reports it on stdout.
+type Message struct {
+	ChatJID   string `json:"chat"`
+	ID        string `json:"id"`
+	SenderJID string `json:"sender"`
+	FromMe    bool   `json:"from_me"`
+	Timestamp int64  `json:"timestamp_ms"`
+	Kind      string `json:"kind"`
+	Text      string `json:"text"`
+	PushName  string `json:"push_name,omitempty"`
+	// TargetID is the message a reaction reacts to. Empty for every other kind.
+	TargetID string `json:"target_id,omitempty"`
+}
+
+// Put inserts or replaces a message and moves its chat's last_message_at forward, never back.
+// It reports whether the row was new, so a history sync replaying a message already seen live
+// does not announce it twice.
+func (s *MessageStore) Put(ctx context.Context, m Message, isGroup bool) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM message WHERE chat_jid = ? AND id = ?`, m.ChatJID, m.ID,
+	).Scan(&exists); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO message (chat_jid, id, sender_jid, from_me, timestamp, kind, text, push_name, target_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (chat_jid, id) DO UPDATE SET
+			kind = excluded.kind, text = excluded.text, target_id = excluded.target_id,
+			push_name = CASE WHEN excluded.push_name = '' THEN message.push_name ELSE excluded.push_name END`,
+		m.ChatJID, m.ID, m.SenderJID, boolInt(m.FromMe), m.Timestamp, m.Kind, m.Text, m.PushName, m.TargetID,
+	); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO chat (jid, is_group, last_message_at) VALUES (?, ?, ?)
+		ON CONFLICT (jid) DO UPDATE SET
+			is_group = excluded.is_group,
+			last_message_at = MAX(chat.last_message_at, excluded.last_message_at)`,
+		m.ChatJID, boolInt(isGroup), m.Timestamp,
+	); err != nil {
+		return false, err
+	}
+	return exists == 0, tx.Commit()
+}
+
+// SetChatName records a name the phone or a history sync gave the chat. An empty name never
+// overwrites a known one.
+func (s *MessageStore) SetChatName(ctx context.Context, jid, name string, isGroup bool) error {
+	if strings.TrimSpace(name) == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO chat (jid, name, is_group) VALUES (?, ?, ?)
+		ON CONFLICT (jid) DO UPDATE SET name = excluded.name, is_group = excluded.is_group`,
+		jid, name, boolInt(isGroup))
+	return err
+}
+
+// SetPushName records the name a person chose for themselves in WhatsApp. It is the fallback
+// name for a one-to-one chat; Bartleby prefers the person's card in Contacts when it has one.
+func (s *MessageStore) SetPushName(ctx context.Context, jid, name string) error {
+	if strings.TrimSpace(name) == "" || jid == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO contact (jid, push_name) VALUES (?, ?)
+		ON CONFLICT (jid) DO UPDATE SET push_name = excluded.push_name`, jid, name)
+	return err
+}
+
+// Chat is one row of the chat list, newest first.
+type Chat struct {
+	JID           string `json:"jid"`
+	Name          string `json:"name"`
+	IsGroup       bool   `json:"is_group"`
+	LastMessageAt int64  `json:"last_message_at_ms"`
+}
+
+func (s *MessageStore) Chats(ctx context.Context, limit int) ([]Chat, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT chat.jid, COALESCE(NULLIF(chat.name, ''), contact.push_name, ''), chat.is_group, chat.last_message_at
+		 FROM chat LEFT JOIN contact ON contact.jid = chat.jid
+		 ORDER BY chat.last_message_at DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var chats []Chat
+	for rows.Next() {
+		var c Chat
+		var group int
+		if err := rows.Scan(&c.JID, &c.Name, &group, &c.LastMessageAt); err != nil {
+			return nil, err
+		}
+		c.IsGroup = group != 0
+		chats = append(chats, c)
+	}
+	return chats, rows.Err()
+}
+
+func (s *MessageStore) Messages(ctx context.Context, chat string, limit int) ([]Message, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT chat_jid, id, sender_jid, from_me, timestamp, kind, text, push_name FROM message
+		WHERE chat_jid = ? ORDER BY timestamp DESC LIMIT ?`, chat, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	for rows.Next() {
+		var m Message
+		var fromMe int
+		if err := rows.Scan(&m.ChatJID, &m.ID, &m.SenderJID, &fromMe, &m.Timestamp, &m.Kind, &m.Text, &m.PushName); err != nil {
+			return nil, err
+		}
+		m.FromMe = fromMe != 0
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// Summarize turns WhatsApp's message protobuf into a kind and the text Bartleby shows. Kinds
+// Bartleby does not render yet still get a row, so nothing a person sent is silently dropped;
+// their kind names the protobuf field ("unsupported:eventMessage"), so the next person to look at
+// one can tell what it was. It returns ok=false for traffic that is not a message a person reads:
+// key distribution, protocol messages, poll votes, pins and the other bookkeeping WhatsApp's own
+// apps never draw as a bubble (ANT-1165).
+func Summarize(msg *waE2E.Message) (kind, text string, ok bool) {
+	if msg == nil {
+		return "", "", false
+	}
+	switch {
+	case msg.GetConversation() != "":
+		return "text", msg.GetConversation(), true
+	case msg.GetExtendedTextMessage() != nil:
+		return "text", msg.GetExtendedTextMessage().GetText(), true
+	case msg.GetImageMessage() != nil:
+		return "image", msg.GetImageMessage().GetCaption(), true
+	case msg.GetVideoMessage() != nil:
+		return "video", msg.GetVideoMessage().GetCaption(), true
+	case msg.GetPtvMessage() != nil:
+		return "video", "", true
+	case msg.GetAudioMessage() != nil:
+		return "audio", "", true
+	case msg.GetDocumentMessage() != nil:
+		return "document", msg.GetDocumentMessage().GetFileName(), true
+	case msg.GetStickerMessage() != nil:
+		return "sticker", "", true
+	case msg.GetContactMessage() != nil:
+		return "contact", msg.GetContactMessage().GetDisplayName(), true
+	case msg.GetContactsArrayMessage() != nil:
+		return "contact", msg.GetContactsArrayMessage().GetDisplayName(), true
+	case msg.GetLocationMessage() != nil:
+		return "location", msg.GetLocationMessage().GetName(), true
+	case msg.GetLiveLocationMessage() != nil:
+		return "location", "", true
+	case msg.GetReactionMessage() != nil:
+		return "reaction", msg.GetReactionMessage().GetText(), true
+	case msg.GetPollCreationMessage() != nil:
+		return "poll", msg.GetPollCreationMessage().GetName(), true
+	case msg.GetPollCreationMessageV2() != nil:
+		return "poll", msg.GetPollCreationMessageV2().GetName(), true
+	case msg.GetPollCreationMessageV3() != nil:
+		return "poll", msg.GetPollCreationMessageV3().GetName(), true
+	case msg.GetPollCreationMessageV5() != nil:
+		return "poll", msg.GetPollCreationMessageV5().GetName(), true
+	case msg.GetPollCreationMessageV6() != nil:
+		return "poll", msg.GetPollCreationMessageV6().GetName(), true
+	case msg.GetEventMessage() != nil:
+		return "event", msg.GetEventMessage().GetName(), true
+	case msg.GetGroupInviteMessage() != nil:
+		return "invite", msg.GetGroupInviteMessage().GetGroupName(), true
+	}
+	if name, found := firstContentField(msg); found {
+		if hiddenFields[name] {
+			return "", "", false
+		}
+		return "unsupported:" + name, "", true
+	}
+	// Nothing but context info: a history sync's system stub ("joined using this group's invite
+	// link") arrives this way. WhatsApp draws those as a grey line, never as a person's bubble.
+	return "", "", false
+}
+
+// hiddenFields are the message kinds that are not something a person reads as a bubble. Each is
+// either folded into another message by WhatsApp's own apps (a vote, an RSVP, an encrypted
+// reaction, an album's header) or is bookkeeping (a pin, keep-in-chat, a call log).
+var hiddenFields = map[string]bool{
+	"protocolMessage": true, "senderKeyDistributionMessage": true,
+	"pollUpdateMessage": true, "encReactionMessage": true, "encEventResponseMessage": true,
+	"eventResponseMessage": true, "pinInChatMessage": true, "keepInChatMessage": true,
+	"albumMessage": true, "messageHistoryBundle": true, "messageHistoryNotice": true,
+	"callLogMesssage": true, "encCommentMessage": true, "pollResultSnapshotMessage": true,
+	"pollResultSnapshotMessageV3": true, "requestPhoneNumberMessage": true,
+	"placeholderMessage": true, "botInvokeMessage": true, "statusMentionMessage": true,
+}
+
+// firstContentField names the first populated field of the message other than its context info.
+func firstContentField(msg *waE2E.Message) (string, bool) {
+	var name string
+	msg.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
+		if fd.Kind() != protoreflect.MessageKind || fd.Name() == "messageContextInfo" {
+			return true
+		}
+		name = string(fd.Name())
+		return false
+	})
+	return name, name != ""
+}
+
+// ReactionTarget is the ID of the message a reaction reacts to, or "" for anything else.
+func ReactionTarget(msg *waE2E.Message) string {
+	return msg.GetReactionMessage().GetKey().GetID()
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func millis(t time.Time) int64 { return t.UnixMilli() }
+
+// sqliteDSN opens a file with foreign keys, WAL, and a busy timeout, in modernc's pragma syntax.
+// WAL is what lets Bartleby read while the helper writes.
+func sqliteDSN(path string) string {
+	return "file:" + path + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+}

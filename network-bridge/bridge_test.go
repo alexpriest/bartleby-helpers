@@ -812,3 +812,18 @@ func TestStatusIsPassive(t *testing.T) {
 		t.Fatalf("status beside serve: exit %d %s", code, out.String())
 	}
 }
+
+// Each real network offers exactly one sign-in, and the connector still has it under that ID: an
+// upgrade that renames a flow fails here instead of leaving an empty Connect sheet.
+func TestEachNetworkOffersOneSignIn(t *testing.T) {
+	for _, name := range compiledNetworks() {
+		n := networks[name]
+		if name == testNetworkName {
+			continue
+		}
+		offered := n.offeredFlows(n.New().GetLoginFlows())
+		if len(offered) != 1 || len(n.LoginFlows) != 1 || offered[0].ID != n.LoginFlows[0] {
+			t.Errorf("%s offers %v, want exactly %v", name, offered, n.LoginFlows)
+		}
+	}
+}

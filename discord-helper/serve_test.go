@@ -302,7 +302,7 @@ func TestServeQRLogin(t *testing.T) {
 	dir := t.TempDir()
 	s := startServe(t, dir, f.env())
 	flows := s.waitFor("login_flows", isEvent("login_flows"))
-	if raw, _ := json.Marshal(flows["flows"]); !strings.Contains(string(raw), `"id":"qr"`) || !strings.Contains(string(raw), `"id":"token"`) {
+	if raw, _ := json.Marshal(flows["flows"]); !strings.Contains(string(raw), `"id":"qr"`) || strings.Contains(string(raw), `"id":"token"`) {
 		t.Errorf("flows = %s", raw)
 	}
 	s.send(map[string]any{"id": "1", "cmd": "login_start", "flow": "qr"})

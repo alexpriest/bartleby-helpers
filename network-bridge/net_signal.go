@@ -10,8 +10,9 @@ import (
 // Signal needs cgo and libsignal_ffi (Rust); README.md has the Mac build.
 func init() {
 	registerNetwork(&Network{
-		Name: "signal",
-		New:  func() bridgev2.NetworkConnector { return &connector.SignalConnector{} },
+		Name:       "signal",
+		LoginFlows: []string{"qr"},
+		New:        func() bridgev2.NetworkConnector { return &connector.SignalConnector{} },
 		Configure: func(cfg map[string]any, s Secrets) {
 			setPath(cfg, "Bartleby", "device_name")
 			setPath(cfg, "", "note_to_self_avatar")

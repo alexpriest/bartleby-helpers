@@ -11,8 +11,9 @@ import (
 // feature in Bartleby; the entitlement check lives in the app, not here.
 func init() {
 	registerNetwork(&Network{
-		Name: "x",
-		New:  func() bridgev2.NetworkConnector { return &connector.TwitterConnector{} },
+		Name:       "x",
+		LoginFlows: []string{"cookies"},
+		New:        func() bridgev2.NetworkConnector { return &connector.TwitterConnector{} },
 		Configure: func(cfg map[string]any, s Secrets) {
 			setPath(cfg, true, "x")
 			setPath(cfg, BackfillChats, "conversation_sync_limit")

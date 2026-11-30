@@ -23,9 +23,11 @@ type LoginFlow struct {
 }
 
 // LoginFlows is what Bartleby offers at Connect, in order.
+// LoginFlows is what the Connect sheet offers: the QR code only (Alex, 2026-11-30: "as simple and
+// rock solid as possible"). The "token" flow still works for login_start, unadvertised, as a
+// fallback someone can be walked through.
 var LoginFlows = []LoginFlow{
 	{ID: "qr", Name: "QR code", Description: "Scan a QR code with the Discord app on your phone."},
-	{ID: "token", Name: "Token", Description: "Paste your Discord token."},
 }
 
 // Login step IDs.

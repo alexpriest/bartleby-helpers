@@ -497,7 +497,7 @@ func (h *Helper) handle(raw any) {
 	case *events.Connected:
 		h.readyOnce.Do(func() { close(h.ready) })
 		h.out.Emit(map[string]any{"event": "connected", "jid": h.ownJID()})
-		go h.copyContactNames(ctx)
+		go h.syncNames(ctx)
 	case *events.OfflineSyncCompleted:
 		h.caughtUpOnce.Do(func() { close(h.caughtUp) })
 		h.out.Emit(map[string]any{"event": "caught_up", "count": evt.Count})
@@ -518,10 +518,17 @@ func (h *Helper) handle(raw any) {
 		h.out.Emit(map[string]any{"event": "client_outdated"})
 		h.finish(6)
 	case *events.PushName:
+		h.rememberLID(ctx, evt.JID, evt.JIDAlt)
 		_ = h.messages.SetPushName(ctx, evt.JID.ToNonAD().String(), evt.NewPushName)
+		if !evt.JIDAlt.IsEmpty() {
+			_ = h.messages.SetPushName(ctx, evt.JIDAlt.ToNonAD().String(), evt.NewPushName)
+		}
 	case *events.Message:
 		if !evt.Info.IsFromMe {
 			_ = h.messages.SetPushName(ctx, evt.Info.Sender.ToNonAD().String(), evt.Info.PushName)
+			if !evt.Info.SenderAlt.IsEmpty() {
+				_ = h.messages.SetPushName(ctx, evt.Info.SenderAlt.ToNonAD().String(), evt.Info.PushName)
+			}
 		}
 		if m, ok := h.record(ctx, evt); ok {
 			h.out.Emit(map[string]any{"event": "message", "message": m})
@@ -533,6 +540,23 @@ func (h *Helper) handle(raw any) {
 			case h.onDemand <- struct{}{}:
 			default:
 			}
+		}
+	case *events.JoinedGroup:
+		h.recordGroup(ctx, &evt.GroupInfo)
+		h.out.Emit(map[string]any{"event": "names"})
+	case *events.GroupInfo:
+		if evt.Name != nil {
+			_ = h.messages.SetChatName(ctx, evt.JID.ToNonAD().String(), evt.Name.Name, true)
+			h.out.Emit(map[string]any{"event": "names"})
+		}
+	case *events.Picture:
+		// WhatsApp says a picture changed. Only a group's is kept here.
+		if evt.JID.Server == types.GroupServer {
+			go func() {
+				if h.syncGroupAvatar(ctx, evt.JID) {
+					h.out.Emit(map[string]any{"event": "names"})
+				}
+			}()
 		}
 	case *events.MediaRetry:
 		h.mediaRetried(ctx, evt)
@@ -575,6 +599,73 @@ func (h *Helper) handle(raw any) {
 	}
 }
 
+// syncNames runs once a connection is up. It fills in what a chat list needs to name things
+// without showing an address: every group's own name (a group that has only had live messages
+// since pairing has none until this runs), the phone numbers behind the privacy IDs ("…@lid")
+// WhatsApp now uses for group members, and the names whatsmeow already knows. It reads; it sends
+// nothing to anyone in a chat.
+func (h *Helper) syncNames(ctx context.Context) {
+	h.copyContactNames(ctx)
+	if groups, err := h.client.GetJoinedGroups(ctx); err != nil {
+		h.out.Error("", "read group names: "+err.Error())
+	} else {
+		for _, g := range groups {
+			h.recordGroup(ctx, g)
+		}
+		h.mapStoredLIDs(ctx)
+		h.out.Emit(map[string]any{"event": "names"})
+		// Pictures last: the names are on screen before the first one is asked for.
+		h.syncGroupAvatars(ctx, groups)
+		return
+	}
+	h.mapStoredLIDs(ctx)
+	h.out.Emit(map[string]any{"event": "names"})
+}
+
+// recordGroup stores a group's name and the phone number behind each member's privacy ID.
+func (h *Helper) recordGroup(ctx context.Context, g *types.GroupInfo) {
+	if g == nil {
+		return
+	}
+	_ = h.messages.SetChatName(ctx, g.JID.ToNonAD().String(), g.Name, true)
+	for _, p := range g.Participants {
+		h.rememberLID(ctx, p.LID, p.PhoneNumber)
+		h.rememberLID(ctx, p.JID, p.PhoneNumber)
+	}
+}
+
+// rememberLID records a privacy ID and the phone number it stands for, whichever order the two
+// arrive in. A pair that isn't one of each is ignored.
+func (h *Helper) rememberLID(ctx context.Context, a, b types.JID) {
+	if a.IsEmpty() || b.IsEmpty() {
+		return
+	}
+	if a.Server == types.DefaultUserServer && b.Server == types.HiddenUserServer {
+		a, b = b, a
+	}
+	if a.Server != types.HiddenUserServer || b.Server != types.DefaultUserServer {
+		return
+	}
+	_ = h.messages.PutLID(ctx, a.ToNonAD().String(), b.ToNonAD().String())
+}
+
+// mapStoredLIDs asks whatsmeow's own map for every privacy ID the store holds without a number.
+func (h *Helper) mapStoredLIDs(ctx context.Context) {
+	lids, err := h.messages.UnmappedLIDs(ctx)
+	if err != nil {
+		return
+	}
+	for _, raw := range lids {
+		lid, err := types.ParseJID(raw)
+		if err != nil {
+			continue
+		}
+		if pn, err := h.device.LIDs.GetPNForLID(ctx, lid); err == nil && !pn.IsEmpty() {
+			h.rememberLID(ctx, lid, pn)
+		}
+	}
+}
+
 // copyContactNames copies the names whatsmeow already knows (the phone's address-book name,
 // else the person's own WhatsApp name) into messages.sqlite, so a one-to-one chat has a name
 // even when the history sync carried none for it.
@@ -601,6 +692,8 @@ func (h *Helper) record(ctx context.Context, evt *events.Message) (Message, bool
 	if p := content.GetProtocolMessage(); p.GetType() == waE2E.ProtocolMessage_MESSAGE_EDIT && p.GetEditedMessage() != nil {
 		content, id = p.GetEditedMessage(), p.GetKey().GetID()
 	}
+	h.rememberLID(ctx, evt.Info.Sender, evt.Info.SenderAlt)
+	content = UnwrapContent(content)
 	kind, text, ok := Summarize(content)
 	if !ok || id == "" {
 		return Message{}, false
@@ -659,6 +752,7 @@ func (h *Helper) recordHistory(ctx context.Context, evt *events.HistorySync) {
 			}
 		}
 	}
+	h.mapStoredLIDs(ctx)
 	h.out.Emit(map[string]any{
 		"event": "history_sync", "sync_type": evt.Data.GetSyncType().String(),
 		"conversations": conversations, "new_messages": stored, "progress": evt.Data.GetProgress(),

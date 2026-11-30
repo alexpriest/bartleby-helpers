@@ -9,6 +9,7 @@ import (
 
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -95,6 +96,10 @@ func TestSummarize(t *testing.T) {
 		{"pin", &waE2E.Message{PinInChatMessage: &waE2E.PinInChatMessage{}}, "", "", false},
 		{"event", &waE2E.Message{EventMessage: &waE2E.EventMessage{Name: proto.String("Dinner")}}, "event", "Dinner", true},
 		{"something new names its field", &waE2E.Message{StickerPackMessage: &waE2E.StickerPackMessage{}}, "unsupported:stickerPackMessage", "", true},
+		{"HD copy of a photo already shown", hdChild(waE2E.MessageAssociation_HD_IMAGE_DUAL_UPLOAD, &waE2E.Message{ImageMessage: &waE2E.ImageMessage{}}), "", "", false},
+		{"HD copy of a video already shown", hdChild(waE2E.MessageAssociation_HD_VIDEO_DUAL_UPLOAD, &waE2E.Message{VideoMessage: &waE2E.VideoMessage{}}), "", "", false},
+		{"album photo", hdChild(waE2E.MessageAssociation_MEDIA_ALBUM, &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String("beach")}}), "image", "beach", true},
+		{"comment", &waE2E.Message{CommentMessage: &waE2E.CommentMessage{Message: &waE2E.Message{Conversation: proto.String("nice")}}}, "text", "nice", true},
 	}
 	for _, c := range cases {
 		kind, text, ok := Summarize(c.msg)
@@ -274,7 +279,164 @@ func TestReactionTargetMigratesASchemaTwoStore(t *testing.T) {
 	if err := s.db.QueryRow(`SELECT target_id FROM message WHERE id = 'old'`).Scan(&target); err != nil || target != "" {
 		t.Fatalf("legacy target = %q err=%v", target, err)
 	}
-	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version); err != nil || version != "4" {
+	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version); err != nil || version != "5" {
 		t.Fatalf("schema_version = %q err=%v", version, err)
+	}
+}
+
+// hdChild is what WhatsApp sends one second after a photo sent in HD: the HD copy, wrapped as an
+// associated child that names the photo it upgrades. An album's photos arrive the same way.
+func hdChild(kind waE2E.MessageAssociation_AssociationType, inner *waE2E.Message) *waE2E.Message {
+	inner.MessageContextInfo = &waE2E.MessageContextInfo{MessageAssociation: &waE2E.MessageAssociation{
+		AssociationType:  kind.Enum(),
+		ParentMessageKey: &waCommon.MessageKey{ID: proto.String("PARENT")},
+	}}
+	return &waE2E.Message{AssociatedChildMessage: &waE2E.FutureProofMessage{Message: inner}}
+}
+
+func TestUnwrapContentReachesTheAlbumPhoto(t *testing.T) {
+	child := hdChild(waE2E.MessageAssociation_MEDIA_ALBUM, &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Mimetype: proto.String("image/jpeg")}})
+	if UnwrapContent(child).GetImageMessage() == nil {
+		t.Fatal("an album photo must reach keepMedia as its ImageMessage, or it never downloads")
+	}
+}
+
+// Rows stored before schema 5 kept no proto, so an HD copy can't be told from an album photo by its
+// content. Every one on Alex's Mac followed a photo or video from the same sender within 11 s:
+// they are HD copies of a photo already shown, and they showed as "A message Bartleby can't show
+// yet" under it.
+func TestSchemaFiveHidesStoredAssociatedChildren(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages.sqlite")
+	s, err := OpenMessageStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat := "120363000000000000@g.us"
+	mustPut(t, s, Message{ChatJID: chat, ID: "child", Timestamp: 2000, Kind: "unsupported:associatedChildMessage"})
+	mustPut(t, s, Message{ChatJID: chat, ID: "new", Timestamp: 3000, Kind: "unsupported:stickerPackMessage"})
+	_, _ = s.db.Exec(`UPDATE meta SET value = '4' WHERE key = 'schema_version'`)
+	_ = s.Close()
+	s, err = OpenMessageStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	kinds := map[string]string{}
+	rows, err := s.db.Query(`SELECT id, kind FROM message`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id, kind string
+		_ = rows.Scan(&id, &kind)
+		kinds[id] = kind
+	}
+	_ = rows.Close()
+	if kinds["child"] != "unsupported" || kinds["new"] != "unsupported:stickerPackMessage" {
+		t.Fatalf("kinds = %v; want the child bare (hidden) and the other unknown kind untouched", kinds)
+	}
+}
+
+func TestLIDMapKeepsOnlyAPrivacyIDAndANumber(t *testing.T) {
+	s, ctx := openTestStore(t), context.Background()
+	lid, pn := "57397959725161@lid", "15125550100@s.whatsapp.net"
+	if _, err := s.Put(ctx, Message{ChatJID: "120363000000000000@g.us", ID: "A1", SenderJID: lid, Timestamp: 1, Kind: "text"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.UnmappedLIDs(ctx); len(got) != 1 || got[0] != lid {
+		t.Fatalf("unmapped before: %v", got)
+	}
+	_ = s.PutLID(ctx, pn, lid) // backwards: ignored
+	_ = s.PutLID(ctx, lid, "120363000000000000@g.us")
+	if got, _ := s.UnmappedLIDs(ctx); len(got) != 1 {
+		t.Fatalf("a malformed pair was stored: %v", got)
+	}
+	if err := s.PutLID(ctx, lid, pn); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.UnmappedLIDs(ctx); len(got) != 0 {
+		t.Fatalf("unmapped after: %v", got)
+	}
+	var stored string
+	if err := s.db.QueryRow(`SELECT pn FROM lid_map WHERE lid = ?`, lid).Scan(&stored); err != nil || stored != pn {
+		t.Fatalf("lid_map: %q %v", stored, err)
+	}
+}
+
+func TestGroupNameArrivesAfterLiveMessages(t *testing.T) {
+	s, ctx := openTestStore(t), context.Background()
+	group := "120363000000000000@g.us"
+	if _, err := s.Put(ctx, Message{ChatJID: group, ID: "A1", SenderJID: "1@lid", Timestamp: 5, Kind: "text"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetChatName(ctx, group, "Book club", true); err != nil {
+		t.Fatal(err)
+	}
+	chats, err := s.Chats(ctx, 10)
+	if err != nil || len(chats) != 1 || chats[0].Name != "Book club" || chats[0].LastMessageAt != 5 {
+		t.Fatalf("chats: %+v %v", chats, err)
+	}
+}
+
+func TestRememberLIDTakesEitherOrder(t *testing.T) {
+	s, ctx := openTestStore(t), context.Background()
+	h := &Helper{messages: s}
+	lid := types.NewJID("57397959725161", types.HiddenUserServer)
+	pn := types.NewJID("15125550100", types.DefaultUserServer)
+	h.rememberLID(ctx, pn, lid)
+	h.rememberLID(ctx, lid, types.EmptyJID)
+	var stored string
+	if err := s.db.QueryRow(`SELECT pn FROM lid_map WHERE lid = ?`, lid.String()).Scan(&stored); err != nil || stored != pn.String() {
+		t.Fatalf("lid_map: %q %v", stored, err)
+	}
+}
+
+// Break caught: a picture link is whatever WhatsApp's reply says, so the helper checks it.
+func TestAvatarLinksStayOnWhatsAppServers(t *testing.T) {
+	for link, want := range map[string]bool{
+		"https://pps.whatsapp.net/v/t61/abc.jpg?oh=1": true,
+		"https://mmg.whatsapp.net/x":                  true,
+		"http://pps.whatsapp.net/x":                   false,
+		"https://pps.whatsapp.net.example.com/x":      false,
+		"https://example.com/pps.whatsapp.net":        false,
+		"https://user@pps.whatsapp.net/x":             false,
+		"file:///etc/passwd":                          false,
+		"":                                            false,
+	} {
+		if got := avatarURLAllowed(link); got != want {
+			t.Errorf("avatarURLAllowed(%q) = %v, want %v", link, got, want)
+		}
+	}
+	if _, err := fetchAvatar(context.Background(), "https://example.com/a.jpg"); err == nil {
+		t.Error("fetchAvatar took a link that is not WhatsApp's")
+	}
+}
+
+func TestChatAvatarIsKeptAndCleared(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	const jid = "120363000000000001@g.us"
+	if got := s.ChatAvatarID(ctx, jid); got != "" {
+		t.Fatalf("a chat with no picture has ID %q", got)
+	}
+	if err := s.SetChatAvatar(ctx, jid, "1700000001", "/tmp/a.jpg"); err != nil {
+		t.Fatal(err)
+	}
+	// A later name must not disturb the picture, nor the picture the name.
+	if err := s.SetChatName(ctx, jid, "Lisbon trip", true); err != nil {
+		t.Fatal(err)
+	}
+	var name, path string
+	if err := s.db.QueryRow(`SELECT name, avatar_path FROM chat WHERE jid = ?`, jid).Scan(&name, &path); err != nil {
+		t.Fatal(err)
+	}
+	if s.ChatAvatarID(ctx, jid) != "1700000001" || path != "/tmp/a.jpg" || name != "Lisbon trip" {
+		t.Errorf("kept id %q path %q name %q", s.ChatAvatarID(ctx, jid), path, name)
+	}
+	if err := s.SetChatAvatar(ctx, jid, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if s.ChatAvatarID(ctx, jid) != "" {
+		t.Error("a removed picture kept its ID")
 	}
 }

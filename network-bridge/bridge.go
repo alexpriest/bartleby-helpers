@@ -11,6 +11,7 @@ import (
 	"mime"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -219,7 +220,7 @@ func (h *Helper) Status() map[string]any {
 
 func (h *Helper) loginFlows() map[string]any {
 	flows := []map[string]string{}
-	for _, f := range h.br.Network.GetLoginFlows() {
+	for _, f := range h.network.offeredFlows(h.br.Network.GetLoginFlows()) {
 		flows = append(flows, map[string]string{"id": f.ID, "name": f.Name, "description": f.Description})
 	}
 	ev := map[string]any{"event": "login_flows", "flows": flows}
@@ -410,11 +411,13 @@ func (h *Helper) loginStart(ctx context.Context, cmd Command) map[string]any {
 	if h.unavailable != "" {
 		return failure(cmd.ID, "login unavailable: "+h.unavailable)
 	}
+	offered := h.network.offeredFlows(h.br.Network.GetLoginFlows())
 	flow := cmd.Flow
-	if flow == "" {
-		if flows := h.br.Network.GetLoginFlows(); len(flows) == 1 {
-			flow = flows[0].ID
-		}
+	if flow == "" && len(offered) == 1 {
+		flow = offered[0].ID
+	}
+	if !slices.ContainsFunc(offered, func(f bridgev2.LoginFlow) bool { return f.ID == flow }) {
+		return failure(cmd.ID, "Bartleby doesn't offer that sign-in for "+h.network.Name)
 	}
 	h.loginMu.Lock()
 	h.clearLoginLocked(true)

@@ -20,6 +20,26 @@ type Network struct {
 	// It is where Bartleby's choices go: device names, sync limits, display name templates, and
 	// secrets such as Telegram's api_id. It may be nil.
 	Configure func(cfg map[string]any, secrets Secrets)
+	// LoginFlows is the one sign-in way Bartleby offers, by the connector's flow ID, in order.
+	// Alex, 2026-11-30: "all of them should be as simple and rock solid as possible". Nil
+	// offers every flow the connector has (the test connector).
+	LoginFlows []string
+}
+
+// offeredFlows filters the connector's flows to the ones this network offers.
+func (n *Network) offeredFlows(all []bridgev2.LoginFlow) []bridgev2.LoginFlow {
+	if n.LoginFlows == nil {
+		return all
+	}
+	var out []bridgev2.LoginFlow
+	for _, id := range n.LoginFlows {
+		for _, f := range all {
+			if f.ID == id {
+				out = append(out, f)
+			}
+		}
+	}
+	return out
 }
 
 // Secrets are the values a person supplies rather than the code: today only Telegram's API

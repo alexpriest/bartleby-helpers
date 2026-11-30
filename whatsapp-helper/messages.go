@@ -44,6 +44,13 @@ CREATE TABLE IF NOT EXISTS contact (
 	jid       TEXT PRIMARY KEY,
 	push_name TEXT NOT NULL DEFAULT ''
 );
+-- lid_map pairs a WhatsApp privacy ID ("…@lid") with the phone-number JID it stands for, so
+-- Bartleby can name a group member or a sender that WhatsApp addressed by LID. Rows only come
+-- from WhatsApp itself: a message's alternate sender, a group's member list, whatsmeow's own map.
+CREATE TABLE IF NOT EXISTS lid_map (
+	lid TEXT PRIMARY KEY,
+	pn  TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS meta (
 	key   TEXT PRIMARY KEY,
 	value TEXT NOT NULL
@@ -61,6 +68,10 @@ func OpenMessageStore(path string) (*MessageStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("create message schema: %w", err)
 	}
+	if err := migrateAvatars(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate message store: %w", err)
+	}
 	if err := migrateReadState(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("add read state: %w", err)
@@ -72,6 +83,10 @@ func OpenMessageStore(path string) (*MessageStore, error) {
 	if err := migrateMedia(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("add media columns: %w", err)
+	}
+	if err := migrateAssociatedChildren(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("hide associated children: %w", err)
 	}
 	return &MessageStore{db: db}, nil
 }
@@ -171,6 +186,20 @@ func migrateMedia(db *sql.DB) error {
 		return err
 	}
 	_, err = db.Exec(`UPDATE meta SET value = '4' WHERE key = 'schema_version'`)
+	return err
+}
+
+// migrateAssociatedChildren is schema 5. Helpers before it stored every associated child as
+// "unsupported:associatedChildMessage" and kept no proto, so Bartleby drew "A message Bartleby
+// can't show yet" under photos sent in HD. Each stored one on Alex's Mac (35, 2026-11-26) followed
+// a photo or video from the same sender within 11 s: an HD copy of a picture already drawn. With
+// nothing left to unwrap, they become bare "unsupported", which Bartleby never draws.
+func migrateAssociatedChildren(db *sql.DB) error {
+	// Idempotent, like the migrations before it, which restamp the version on every open.
+	if _, err := db.Exec(`UPDATE message SET kind = 'unsupported' WHERE kind = 'unsupported:associatedChildMessage'`); err != nil {
+		return err
+	}
+	_, err := db.Exec(`UPDATE meta SET value = '5' WHERE key = 'schema_version'`)
 	return err
 }
 
@@ -474,6 +503,42 @@ func (s *MessageStore) SetPushName(ctx context.Context, jid, name string) error 
 	return err
 }
 
+// PutLID records that a privacy ID stands for a phone-number JID. Both must be bare user JIDs:
+// a LID on "lid", a phone number on "s.whatsapp.net". Anything else is ignored.
+func (s *MessageStore) PutLID(ctx context.Context, lid, pn string) error {
+	if !strings.HasSuffix(lid, "@lid") || !strings.HasSuffix(pn, "@s.whatsapp.net") {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO lid_map (lid, pn) VALUES (?, ?)
+		ON CONFLICT (lid) DO UPDATE SET pn = excluded.pn`, lid, pn)
+	return err
+}
+
+// UnmappedLIDs lists the privacy IDs the store holds, as senders or as chats, that lid_map
+// cannot yet turn into a phone number.
+func (s *MessageStore) UnmappedLIDs(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT jid FROM (
+			SELECT DISTINCT sender_jid AS jid FROM message WHERE sender_jid LIKE '%@lid'
+			UNION SELECT jid FROM chat WHERE jid LIKE '%@lid'
+			UNION SELECT jid FROM contact WHERE jid LIKE '%@lid'
+		) WHERE jid NOT IN (SELECT lid FROM lid_map)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var lids []string
+	for rows.Next() {
+		var lid string
+		if err := rows.Scan(&lid); err != nil {
+			return nil, err
+		}
+		lids = append(lids, lid)
+	}
+	return lids, rows.Err()
+}
+
 // Chat is one row of the chat list, newest first.
 type Chat struct {
 	JID           string `json:"jid"`
@@ -533,6 +598,10 @@ func (s *MessageStore) Messages(ctx context.Context, chat string, limit int) ([]
 // apps never draw as a bubble (ANT-1165).
 func Summarize(msg *waE2E.Message) (kind, text string, ok bool) {
 	if msg == nil {
+		return "", "", false
+	}
+	msg = UnwrapContent(msg)
+	if replacesShownMedia(msg) {
 		return "", "", false
 	}
 	switch {
@@ -612,6 +681,43 @@ func firstContentField(msg *waE2E.Message) (string, bool) {
 		return false
 	})
 	return name, name != ""
+}
+
+// UnwrapContent opens the wrappers whatsmeow's UnwrapRaw leaves closed. An associated child is a
+// photo or video tied to another message: the HD copy of a photo already sent, or one photo of an
+// album. A comment is a reply under a channel or community post. Either way the content a person
+// reads is the message inside. The wrapper's context info carries over when the inner message has
+// none, as UnwrapRaw does, so the association survives.
+func UnwrapContent(msg *waE2E.Message) *waE2E.Message {
+	for range 4 {
+		var inner *waE2E.Message
+		switch {
+		case msg.GetAssociatedChildMessage().GetMessage() != nil:
+			inner = msg.GetAssociatedChildMessage().GetMessage()
+		case msg.GetCommentMessage().GetMessage() != nil:
+			inner = msg.GetCommentMessage().GetMessage()
+		default:
+			return msg
+		}
+		if inner.GetMessageContextInfo() == nil && msg.GetMessageContextInfo() != nil {
+			inner.MessageContextInfo = msg.GetMessageContextInfo()
+		}
+		msg = inner
+	}
+	return msg
+}
+
+// replacesShownMedia reports a second upload of a photo or video already in the chat. WhatsApp
+// sends a photo in HD as two messages a second apart, the standard one and then the HD copy
+// naming it as its parent; its own apps draw one picture.
+func replacesShownMedia(msg *waE2E.Message) bool {
+	switch msg.GetMessageContextInfo().GetMessageAssociation().GetAssociationType() {
+	case waE2E.MessageAssociation_HD_IMAGE_DUAL_UPLOAD, waE2E.MessageAssociation_HD_VIDEO_DUAL_UPLOAD,
+		waE2E.MessageAssociation_HEVC_VIDEO_DUAL_UPLOAD, waE2E.MessageAssociation_AV1_VIDEO_DUAL_UPLOAD,
+		waE2E.MessageAssociation_STREAMED_HD_VIDEO_DUAL_UPLOAD, waE2E.MessageAssociation_MOTION_PHOTO:
+		return true
+	}
+	return false
 }
 
 // ReactionTarget is the ID of the message a reaction reacts to, or "" for anything else.

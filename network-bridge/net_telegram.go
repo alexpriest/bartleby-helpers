@@ -12,8 +12,9 @@ import (
 // connector's own ValidateConfig fails and the helper reports login unavailable.
 func init() {
 	registerNetwork(&Network{
-		Name: "telegram",
-		New:  func() bridgev2.NetworkConnector { return &connector.TelegramConnector{} },
+		Name:       "telegram",
+		LoginFlows: []string{"qr"},
+		New:        func() bridgev2.NetworkConnector { return &connector.TelegramConnector{} },
 		Configure: func(cfg map[string]any, s Secrets) {
 			setPath(cfg, s.TelegramAPIID, "api_id")
 			setPath(cfg, s.TelegramAPIHash, "api_hash")

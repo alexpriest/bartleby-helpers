@@ -62,6 +62,7 @@ func run(args []string, stdin *os.File, stdout *os.File) int {
 	fs := flag.NewFlagSet("bartleby-wa", flag.ContinueOnError)
 	dir := fs.String("dir", defaultDir(), "directory holding session.sqlite and messages.sqlite")
 	limit := fs.Int("limit", 50, "rows to print for chats and messages")
+	historySince, historyBackfill := addHistoryFlags(fs)
 	out := NewEmitter(stdout)
 	rest, err := parseInterleaved(fs, args)
 	if err != nil {
@@ -97,7 +98,7 @@ func run(args []string, stdin *os.File, stdout *os.File) int {
 	}
 	defer unlock()
 
-	h, err := Open(ctx, *dir, out)
+	h, err := Open(ctx, *dir, HistoryLimit{SinceMS: *historySince, Backfill: *historyBackfill}, out)
 	if err != nil {
 		out.Error("", err.Error())
 		return 1
@@ -160,6 +161,8 @@ func defaultDir() string {
 
 // Helper owns one linked device: its session keys, its connection, and its message store.
 type Helper struct {
+	// history is the person's import cutoff; older history-sync messages are not recorded.
+	history   HistoryLimit
 	out       *Emitter
 	container *sqlstore.Container
 	device    *store.Device
@@ -178,13 +181,22 @@ type Helper struct {
 	mediaWake chan struct{}
 	// onDemand receives a signal when the phone answers a backfill's history request.
 	onDemand chan struct{}
+	// historyAsked holds the chats fetch_media has already asked the phone about this serve, so
+	// scrolling a chat never sends a second request.
+	historyAsked   map[string]bool
+	historyAskedMu sync.Mutex
 }
 
-func Open(ctx context.Context, dir string, out *Emitter) (*Helper, error) {
+func Open(ctx context.Context, dir string, history HistoryLimit, out *Emitter) (*Helper, error) {
 	store.SetOSInfo(LinkedDeviceName, [3]uint32{0, 1, 0})
 	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_DESKTOP.Enum()
 	// Ask the phone for a modest backlog at pairing time, not years of it.
 	store.DeviceProps.RequireFullSync = proto.Bool(false)
+	// The person's import choice: ask for no more days than they wanted (HistoryLimit).
+	if days := history.syncDays(time.Now()); days != nil && store.DeviceProps.HistorySyncConfig != nil {
+		store.DeviceProps.HistorySyncConfig.RecentSyncDaysLimit = days
+		store.DeviceProps.HistorySyncConfig.FullSyncDaysLimit = days
+	}
 
 	container, err := sqlstore.New(ctx, "sqlite", sqliteDSN(filepath.Join(dir, "session.sqlite")), nil)
 	if err != nil {
@@ -201,7 +213,7 @@ func Open(ctx context.Context, dir string, out *Emitter) (*Helper, error) {
 		return nil, err
 	}
 	h := &Helper{
-		out: out, container: container, device: device, messages: messages,
+		out: out, container: container, device: device, messages: messages, history: history,
 		ready: make(chan struct{}), caughtUp: make(chan struct{}), done: make(chan int, 1),
 		mediaDir: filepath.Join(dir, "media"), mediaWake: make(chan struct{}, 1),
 		onDemand: make(chan struct{}, 1),
@@ -285,6 +297,16 @@ type Command struct {
 	Cmd  string `json:"cmd"`
 	Chat string `json:"chat,omitempty"`
 	Text string `json:"text,omitempty"`
+	// ReplyTo quotes a stored message (send, send_file). Target names the message a react, edit
+	// or unsend acts on. Emoji is a reaction; empty takes the person's own reaction back.
+	ReplyTo string `json:"reply_to,omitempty"`
+	Target  string `json:"target,omitempty"`
+	Emoji   string `json:"emoji,omitempty"`
+	// Path is a file to send; Caption goes with it.
+	Path    string `json:"path,omitempty"`
+	Caption string `json:"caption,omitempty"`
+	// IDs are the messages fetch_media asks for: the photos a chat shows without a file.
+	IDs []string `json:"ids,omitempty"`
 }
 
 func (h *Helper) readCommands(ctx context.Context, stdin *os.File) {
@@ -302,9 +324,21 @@ func (h *Helper) readCommands(ctx context.Context, stdin *os.File) {
 		}
 		switch cmd.Cmd {
 		case "send":
-			h.out.Emit(h.send(ctx, cmd.ID, cmd.Chat, cmd.Text))
+			h.out.Emit(h.send(ctx, cmd.ID, cmd.Chat, cmd.Text, cmd.ReplyTo))
+		case "react":
+			h.out.Emit(h.react(ctx, cmd.ID, cmd.Chat, cmd.Target, cmd.Emoji))
+		case "edit":
+			h.out.Emit(h.edit(ctx, cmd.ID, cmd.Chat, cmd.Target, cmd.Text))
+		case "unsend":
+			h.out.Emit(h.unsend(ctx, cmd.ID, cmd.Chat, cmd.Target))
+		case "send_file":
+			h.out.Emit(h.sendFile(ctx, cmd.ID, cmd.Chat, cmd.Path, cmd.Caption, cmd.ReplyTo))
 		case "mark-read":
 			h.out.Emit(h.markRead(ctx, cmd.ID, cmd.Chat))
+		case "mark-unread":
+			h.out.Emit(h.markUnread(ctx, cmd.ID, cmd.Chat))
+		case "fetch_media":
+			h.out.Emit(h.fetchOnView(ctx, cmd.ID, cmd.Chat, cmd.IDs))
 		case "status":
 			status := h.Status()
 			status["id"] = cmd.ID
@@ -339,7 +373,7 @@ func (h *Helper) SendOnce(ctx context.Context, chat, text string) int {
 		h.out.Error("", "timed out waiting for WhatsApp to connect")
 		return 1
 	}
-	result := h.send(ctx, "", chat, text)
+	result := h.send(ctx, "", chat, text, "")
 	h.out.Emit(result)
 	if ok, _ := result["ok"].(bool); ok {
 		return 0
@@ -432,37 +466,6 @@ func (h *Helper) recordRead(ctx context.Context, chat string, through int64) {
 	h.out.Emit(map[string]any{"event": "read_state", "read_state": state})
 }
 
-func (h *Helper) send(ctx context.Context, id, chat, text string) map[string]any {
-	result := map[string]any{"event": "result", "id": id, "ok": false}
-	to, err := ParseChat(chat)
-	if err != nil {
-		result["error"] = err.Error()
-		return result
-	}
-	if strings.TrimSpace(text) == "" {
-		result["error"] = "empty message"
-		return result
-	}
-	resp, err := h.client.SendMessage(ctx, to, &waE2E.Message{Conversation: proto.String(text)})
-	if err != nil {
-		result["error"] = err.Error()
-		return result
-	}
-	own := h.ownJID()
-	m := Message{
-		ChatJID: to.String(), ID: resp.ID, SenderJID: own, FromMe: true,
-		Timestamp: millis(resp.Timestamp), Kind: "text", Text: text,
-	}
-	if _, err := h.messages.Put(ctx, m, to.Server == types.GroupServer); err != nil {
-		h.out.Error(id, "sent, but not stored: "+err.Error())
-	}
-	result["ok"] = true
-	result["message_id"] = resp.ID
-	result["timestamp_ms"] = m.Timestamp
-	result["chat"] = m.ChatJID
-	return result
-}
-
 func (h *Helper) Logout(ctx context.Context) int {
 	if h.device.ID == nil {
 		h.out.Emit(map[string]any{"event": "logged_out", "reason": "not paired"})
@@ -530,7 +533,7 @@ func (h *Helper) handle(raw any) {
 				_ = h.messages.SetPushName(ctx, evt.Info.SenderAlt.ToNonAD().String(), evt.Info.PushName)
 			}
 		}
-		if m, ok := h.record(ctx, evt); ok {
+		if m, changed, _ := h.record(ctx, evt); changed {
 			h.out.Emit(map[string]any{"event": "message", "message": m})
 		}
 	case *events.HistorySync:
@@ -684,33 +687,85 @@ func (h *Helper) copyContactNames(ctx context.Context) {
 	}
 }
 
-// record stores a live or replayed message and reports whether it was new.
-func (h *Helper) record(ctx context.Context, evt *events.Message) (Message, bool) {
+// record stores a live or replayed message. It reports whether the row changed (a new message,
+// an edit or a deletion), which is what the live stream announces, and whether it was new, which
+// is what a history sync counts.
+func (h *Helper) record(ctx context.Context, evt *events.Message) (m Message, changed, isNew bool) {
 	content, id := evt.Message, evt.Info.ID
-	// A live edit arrives as a protocol message naming the original. Store the new text over the
-	// original row; Put keeps that row's own timestamp, so an edit never moves a message.
-	if p := content.GetProtocolMessage(); p.GetType() == waE2E.ProtocolMessage_MESSAGE_EDIT && p.GetEditedMessage() != nil {
-		content, id = p.GetEditedMessage(), p.GetKey().GetID()
-	}
 	h.rememberLID(ctx, evt.Info.Sender, evt.Info.SenderAlt)
+	chat := evt.Info.Chat.ToNonAD().String()
+	at := millis(evt.Info.Timestamp)
+	if p := content.GetProtocolMessage(); p != nil {
+		switch p.GetType() {
+		case waE2E.ProtocolMessage_MESSAGE_EDIT:
+			if p.GetEditedMessage() == nil {
+				return Message{}, false, false
+			}
+			// A live edit names the original. Store the new text over the original row and stamp
+			// the edit; the row keeps its own timestamp, so an edit never moves a message.
+			content, id = UnwrapContent(p.GetEditedMessage()), p.GetKey().GetID()
+			kind, text, ok := Summarize(content)
+			if !ok || id == "" {
+				return Message{}, false, false
+			}
+			if p.GetTimestampMS() > 0 {
+				at = p.GetTimestampMS()
+			}
+			if found, err := h.messages.Edit(ctx, chat, id, text, at); err != nil {
+				h.out.Error("", "store edit: "+err.Error())
+				return Message{}, false, false
+			} else if found {
+				stored, _, _ := h.messages.Get(ctx, chat, id)
+				return stored, true, false
+			}
+			// The original never reached this Mac: keep the edited text under its ID.
+			m = Message{
+				ChatJID: chat, ID: id, SenderJID: evt.Info.Sender.ToNonAD().String(), FromMe: evt.Info.IsFromMe,
+				Timestamp: millis(evt.Info.Timestamp), Kind: kind, Text: text, PushName: evt.Info.PushName,
+				EditedAt: at, ReplyTo: QuotedID(content),
+			}
+			isNew, err := h.messages.Put(ctx, m, evt.Info.IsGroup)
+			if err != nil {
+				h.out.Error("", "store message: "+err.Error())
+				return m, false, false
+			}
+			return m, true, isNew
+		case waE2E.ProtocolMessage_REVOKE:
+			// "Delete for everyone", by its sender or a group admin. The row stays, emptied.
+			target := p.GetKey().GetID()
+			if target == "" {
+				return Message{}, false, false
+			}
+			found, err := h.messages.Delete(ctx, chat, target, at)
+			if err != nil {
+				h.out.Error("", "store deletion: "+err.Error())
+				return Message{}, false, false
+			}
+			if !found {
+				return Message{}, false, false
+			}
+			stored, _, _ := h.messages.Get(ctx, chat, target)
+			return stored, true, false
+		}
+	}
 	content = UnwrapContent(content)
 	kind, text, ok := Summarize(content)
 	if !ok || id == "" {
-		return Message{}, false
+		return Message{}, false, false
 	}
-	m := Message{
-		ChatJID: evt.Info.Chat.ToNonAD().String(), ID: id,
+	m = Message{
+		ChatJID: chat, ID: id,
 		SenderJID: evt.Info.Sender.ToNonAD().String(), FromMe: evt.Info.IsFromMe,
-		Timestamp: millis(evt.Info.Timestamp), Kind: kind, Text: text, PushName: evt.Info.PushName,
-		TargetID: ReactionTarget(content),
+		Timestamp: at, Kind: kind, Text: text, PushName: evt.Info.PushName,
+		TargetID: ReactionTarget(content), ReplyTo: QuotedID(content),
 	}
 	isNew, err := h.messages.Put(ctx, m, evt.Info.IsGroup)
 	if err != nil {
 		h.out.Error("", "store message: "+err.Error())
-		return m, false
+		return m, false, false
 	}
 	h.keepMedia(ctx, m, content)
-	return m, isNew
+	return m, isNew, isNew
 }
 
 func (h *Helper) recordHistory(ctx context.Context, evt *events.HistorySync) {
@@ -732,7 +787,10 @@ func (h *Helper) recordHistory(ctx context.Context, evt *events.HistorySync) {
 			if err != nil {
 				continue
 			}
-			if _, isNew := h.record(ctx, parsed); isNew {
+			if !h.history.keeps(parsed.Info.Timestamp.UnixMilli()) {
+				continue
+			}
+			if _, _, isNew := h.record(ctx, parsed); isNew {
 				stored++
 			}
 		}

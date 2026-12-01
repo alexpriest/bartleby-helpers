@@ -31,6 +31,8 @@ type fakeConnector struct {
 	sent     []string
 	sendSeq  int
 	readRecs atomic.Int32
+	unreacts atomic.Int32
+	lastRead atomic.Pointer[bridgev2.MatrixReadReceipt]
 }
 
 var (
@@ -289,6 +291,7 @@ func (c *fullClient) HandleMatrixReaction(ctx context.Context, msg *bridgev2.Mat
 }
 
 func (c *fullClient) HandleMatrixReactionRemove(ctx context.Context, msg *bridgev2.MatrixReactionRemove) error {
+	c.f.unreacts.Add(1)
 	return nil
 }
 
@@ -298,6 +301,8 @@ func (c *fullClient) HandleMatrixMessageRemove(ctx context.Context, msg *bridgev
 
 func (c *fullClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2.MatrixReadReceipt) error {
 	c.f.readRecs.Add(1)
+	copied := *msg
+	c.f.lastRead.Store(&copied)
 	return nil
 }
 

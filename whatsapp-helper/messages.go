@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -87,6 +88,10 @@ func OpenMessageStore(path string) (*MessageStore, error) {
 	if err := migrateAssociatedChildren(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("hide associated children: %w", err)
+	}
+	if err := migrateEditsAndReplies(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("add edits and replies: %w", err)
 	}
 	return &MessageStore{db: db}, nil
 }
@@ -340,6 +345,62 @@ func (s *MessageStore) MarkMediaRetrying(ctx context.Context, chat, id string) (
 	return c, err == nil, err
 }
 
+// FetchOnView is what opening a chat asks for its photos that have no file yet (build 137: photos
+// older than the queue window were kept but never fetched, and a failed one was never asked
+// again). A photo kept but not queued, or one that failed without a re-upload ever being asked,
+// goes back in the queue with a fresh count. A photo with no download details is returned in
+// bare, for a history request to the phone. A photo already downloaded, queued, waiting on a
+// re-upload, or refused after one stays as it is.
+func (s *MessageStore) FetchOnView(ctx context.Context, chat string, ids []string) (queued, bare []string, err error) {
+	for _, id := range ids {
+		var state string
+		var retried int
+		var hasProto bool
+		err := s.db.QueryRowContext(ctx, `
+			SELECT media_state, media_retried, media_proto IS NOT NULL FROM message
+			WHERE chat_jid = ? AND id = ? AND kind IN ('image', 'video', 'audio')`, chat, id).
+			Scan(&state, &retried, &hasProto)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return queued, bare, err
+		}
+		switch {
+		case !hasProto && (state == "" || state == "stored"):
+			bare = append(bare, id)
+		case state == "stored" || (state == "failed" && retried == 0):
+			if _, err := s.db.ExecContext(ctx, `
+				UPDATE message SET media_state = 'pending', media_attempts = 0
+				WHERE chat_jid = ? AND id = ?`, chat, id); err != nil {
+				return queued, bare, err
+			}
+			queued = append(queued, id)
+		}
+	}
+	return queued, bare, nil
+}
+
+// NewestTimestamp is the newest of these messages' timestamps in a chat, or 0 when none is stored.
+func (s *MessageStore) NewestTimestamp(ctx context.Context, chat string, ids []string) (int64, error) {
+	var newest int64
+	for _, id := range ids {
+		var ts int64
+		err := s.db.QueryRowContext(ctx,
+			`SELECT timestamp FROM message WHERE chat_jid = ? AND id = ?`, chat, id).Scan(&ts)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		if ts > newest {
+			newest = ts
+		}
+	}
+	return newest, nil
+}
+
 // MediaProto is a row's stored download details and the MIME type that says which kind they are.
 func (s *MessageStore) MediaProto(ctx context.Context, chat, id string) ([]byte, string, error) {
 	var raw []byte
@@ -438,6 +499,12 @@ type Message struct {
 	PushName  string `json:"push_name,omitempty"`
 	// TargetID is the message a reaction reacts to. Empty for every other kind.
 	TargetID string `json:"target_id,omitempty"`
+	// EditedAt is when the text was last edited (ms), 0 for a message never edited.
+	EditedAt int64 `json:"edited_at_ms,omitempty"`
+	// Deleted marks a message its sender deleted for everyone. The row stays, without its text.
+	Deleted bool `json:"deleted,omitempty"`
+	// ReplyTo is the ID of the message this one quotes. Empty when it quotes nothing.
+	ReplyTo string `json:"reply_to,omitempty"`
 }
 
 // Put inserts or replaces a message and moves its chat's last_message_at forward, never back.
@@ -456,13 +523,24 @@ func (s *MessageStore) Put(ctx context.Context, m Message, isGroup bool) (bool, 
 	).Scan(&exists); err != nil {
 		return false, err
 	}
+	// A history sync replays the original of a message edited or deleted since: the edit and
+	// the deletion win, the way they do in the network bridge's store.
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO message (chat_jid, id, sender_jid, from_me, timestamp, kind, text, push_name, target_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO message (chat_jid, id, sender_jid, from_me, timestamp, kind, text, push_name, target_id,
+			edited_at, deleted, reply_to)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (chat_jid, id) DO UPDATE SET
-			kind = excluded.kind, text = excluded.text, target_id = excluded.target_id,
+			kind = CASE WHEN message.deleted != 0 THEN message.kind ELSE excluded.kind END,
+			text = CASE
+				WHEN message.deleted != 0 THEN message.text
+				WHEN message.edited_at > 0 AND excluded.edited_at = 0 THEN message.text
+				ELSE excluded.text END,
+			edited_at = MAX(message.edited_at, excluded.edited_at),
+			target_id = excluded.target_id,
+			reply_to = CASE WHEN excluded.reply_to = '' THEN message.reply_to ELSE excluded.reply_to END,
 			push_name = CASE WHEN excluded.push_name = '' THEN message.push_name ELSE excluded.push_name END`,
 		m.ChatJID, m.ID, m.SenderJID, boolInt(m.FromMe), m.Timestamp, m.Kind, m.Text, m.PushName, m.TargetID,
+		m.EditedAt, boolInt(m.Deleted), m.ReplyTo,
 	); err != nil {
 		return false, err
 	}
@@ -738,4 +816,117 @@ func millis(t time.Time) int64 { return t.UnixMilli() }
 // WAL is what lets Bartleby read while the helper writes.
 func sqliteDSN(path string) string {
 	return "file:" + path + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+}
+
+// migrateEditsAndReplies is schema 6, the columns the network bridge's store already has:
+// edited_at (ms of the latest edit), deleted (deleted for everyone) and reply_to (the quoted
+// message's ID). Rows stored before it read as never edited, present, and quoting nothing.
+func migrateEditsAndReplies(db *sql.DB) error {
+	have := map[string]bool{}
+	rows, err := db.Query(`SELECT name FROM pragma_table_info('message')`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		have[name] = true
+	}
+	_ = rows.Close()
+	columns := []struct{ name, decl string }{
+		{"edited_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"deleted", "INTEGER NOT NULL DEFAULT 0"},
+		{"reply_to", "TEXT NOT NULL DEFAULT ''"},
+	}
+	for _, c := range columns {
+		if have[c.name] {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE message ADD COLUMN ` + c.name + ` ` + c.decl); err != nil {
+			return err
+		}
+	}
+	_, err = db.Exec(`UPDATE meta SET value = '6' WHERE key = 'schema_version'`)
+	return err
+}
+
+// Get reads one stored message.
+func (s *MessageStore) Get(ctx context.Context, chat, id string) (Message, bool, error) {
+	var m Message
+	var fromMe, deleted int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT chat_jid, id, sender_jid, from_me, timestamp, kind, text, push_name, target_id,
+			edited_at, deleted, reply_to
+		FROM message WHERE chat_jid = ? AND id = ?`, chat, id,
+	).Scan(&m.ChatJID, &m.ID, &m.SenderJID, &fromMe, &m.Timestamp, &m.Kind, &m.Text, &m.PushName,
+		&m.TargetID, &m.EditedAt, &deleted, &m.ReplyTo)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Message{}, false, nil
+	}
+	if err != nil {
+		return Message{}, false, err
+	}
+	m.FromMe, m.Deleted = fromMe != 0, deleted != 0
+	return m, true, nil
+}
+
+// Edit replaces a stored message's text and stamps when. It reports whether the row existed.
+// A deleted message stays deleted.
+func (s *MessageStore) Edit(ctx context.Context, chat, id, text string, at int64) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE message SET text = ?, edited_at = MAX(edited_at, ?)
+		WHERE chat_jid = ? AND id = ? AND deleted = 0`, text, at, chat, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// Delete marks a message deleted for everyone: its text goes and the row stays, so the transcript
+// can say it was deleted. A downloaded file stays on disk until the chat is unlinked; Bartleby no
+// longer draws it. It reports whether the row existed.
+func (s *MessageStore) Delete(ctx context.Context, chat, id string, at int64) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE message SET deleted = 1, text = '', edited_at = MAX(edited_at, ?)
+		WHERE chat_jid = ? AND id = ?`, at, chat, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ContextInfo is the context a message carries: what it quotes, who it mentions. Only the kinds
+// a person can quote from have one.
+func ContextInfo(msg *waE2E.Message) *waE2E.ContextInfo {
+	switch {
+	case msg.GetExtendedTextMessage() != nil:
+		return msg.GetExtendedTextMessage().GetContextInfo()
+	case msg.GetImageMessage() != nil:
+		return msg.GetImageMessage().GetContextInfo()
+	case msg.GetVideoMessage() != nil:
+		return msg.GetVideoMessage().GetContextInfo()
+	case msg.GetPtvMessage() != nil:
+		return msg.GetPtvMessage().GetContextInfo()
+	case msg.GetAudioMessage() != nil:
+		return msg.GetAudioMessage().GetContextInfo()
+	case msg.GetDocumentMessage() != nil:
+		return msg.GetDocumentMessage().GetContextInfo()
+	case msg.GetStickerMessage() != nil:
+		return msg.GetStickerMessage().GetContextInfo()
+	case msg.GetContactMessage() != nil:
+		return msg.GetContactMessage().GetContextInfo()
+	case msg.GetLocationMessage() != nil:
+		return msg.GetLocationMessage().GetContextInfo()
+	}
+	return nil
+}
+
+// QuotedID is the ID of the message this one replies to, or "".
+func QuotedID(msg *waE2E.Message) string {
+	return ContextInfo(msg).GetStanzaID()
 }

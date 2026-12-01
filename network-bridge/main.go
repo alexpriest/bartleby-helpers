@@ -51,6 +51,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	dir := fs.String("dir", "", "directory holding bridge.db and messages.sqlite (default ~/Library/Application Support/Bartleby/Networks/<network>)")
 	configPath := fs.String("config", "", "optional JSON file of secrets, e.g. Telegram's api_id and api_hash")
 	limit := fs.Int("limit", 50, "rows to print for chats and messages")
+	historySince, historyBackfill := addHistoryFlags(fs)
 	out := NewEmitter(stdout)
 	rest, err := parseInterleaved(fs, args)
 	if err != nil {
@@ -134,7 +135,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	h, err := Open(ctx, n, *dir, secrets, out, newLogger(stderr))
+	history := HistoryLimit{SinceMS: *historySince, Backfill: *historyBackfill}
+	h, err := Open(ctx, n, *dir, secrets, history, out, newLogger(stderr))
 	if err != nil {
 		out.Error("", err.Error())
 		return 1

@@ -483,6 +483,21 @@ func TestOwnSendWritesRowBeforeResult(t *testing.T) {
 	if text, kind, fromMe, _, _, ok := row(t, db, "dm-alice", fmt.Sprint(r["message_id"])); !ok || kind != "reaction" || text != "❤️" || !fromMe {
 		t.Fatalf("own reaction row: %q %q %v %v (%v)", text, kind, fromMe, ok, r)
 	}
+	// An empty emoji takes the person's reaction back (it answered "no emoji given" until 2026-11-30,
+	// so a tapback could be set on Signal or Telegram and never removed).
+	own := fmt.Sprint(r["message_id"])
+	if r := h.command(map[string]any{"cmd": "react", "chat": "dm-alice", "target": "m1", "emoji": ""}); r["ok"] != true {
+		t.Fatalf("unreact: %v", r)
+	}
+	if got := currentFake().unreacts.Load(); got != 1 {
+		t.Fatalf("network got %d reaction removals", got)
+	}
+	if text, kind, fromMe, _, _, ok := row(t, db, "dm-alice", own); !ok || kind != "reaction" || text != "" || !fromMe {
+		t.Fatalf("removed reaction row: %q %q %v %v", text, kind, fromMe, ok)
+	}
+	if r := h.command(map[string]any{"cmd": "react", "chat": "dm-alice", "target": "m1", "emoji": ""}); r["ok"] != false {
+		t.Fatalf("a second removal: %v", r)
+	}
 	if r := h.command(map[string]any{"cmd": "edit", "chat": "dm-alice", "target": "sent-1", "text": "running late"}); r["ok"] != true {
 		t.Fatalf("edit: %v", r)
 	}
@@ -611,6 +626,59 @@ func TestReadReceiptFromOwnDeviceMarksRead(t *testing.T) {
 	h.waitFor(before, isEvent("receipt", "chat", "dm-alice"))
 }
 
+// mark_read goes to the connector's own read-receipt handler, reaching back to the start of what
+// the bridge holds the first time and from the last mark after that; the chat then reads as read.
+func TestMarkReadUsesTheConnectorsReadReceipt(t *testing.T) {
+	h := serve(t, t.TempDir(), nil)
+	h.loginPhone()
+	db := h.store()
+	h.remote(remoteText("dm-alice", alice, "m1", "hi", 1_700_000_000_000))
+	h.waitFor(0, isMessage("m1"))
+	h.remote(remoteText("dm-alice", alice, "m2", "you there?", 1_700_000_005_000))
+	h.waitFor(0, isMessage("m2"))
+
+	if r := h.command(map[string]any{"cmd": "mark_read", "chat": "dm-alice"}); r["ok"] != true {
+		t.Fatalf("mark_read: %v", r)
+	}
+	got := currentFake().lastRead.Load()
+	if got == nil || got.ExactMessage == nil || got.ExactMessage.ID != "m2" {
+		t.Fatalf("receipt: %+v", got)
+	}
+	if !got.ReadUpTo.Equal(time.UnixMilli(1_700_000_005_000)) || !got.LastRead.Before(time.UnixMilli(1_700_000_000_000)) {
+		t.Fatalf("first mark reads %v..%v, want from before m1 to m2", got.LastRead, got.ReadUpTo)
+	}
+	var through int64
+	var unread int
+	_ = db.QueryRow(`SELECT read_through, marked_unread FROM chat WHERE jid = 'dm-alice'`).Scan(&through, &unread)
+	if through < 1_700_000_005_000 || unread != 0 {
+		t.Fatalf("read_through %d marked_unread %d", through, unread)
+	}
+
+	h.remote(remoteText("dm-alice", alice, "m3", "hello?", 1_700_000_009_000))
+	h.waitFor(0, isMessage("m3"))
+	if r := h.command(map[string]any{"cmd": "mark_read", "chat": "dm-alice"}); r["ok"] != true {
+		t.Fatalf("second mark_read: %v", r)
+	}
+	got = currentFake().lastRead.Load()
+	if !got.LastRead.Equal(time.UnixMilli(1_700_000_005_000)) || got.ExactMessage.ID != "m3" {
+		t.Fatalf("second mark reads %v..%v (%s), want from m2 to m3", got.LastRead, got.ReadUpTo, got.ExactMessage.ID)
+	}
+	// Marking read again with nothing new still reaches the network rather than being a no-op.
+	if r := h.command(map[string]any{"cmd": "mark_read", "chat": "dm-alice"}); r["ok"] != true {
+		t.Fatalf("third mark_read: %v", r)
+	}
+	if got = currentFake().lastRead.Load(); !got.ReadUpTo.After(got.LastRead) {
+		t.Fatalf("repeat mark is a no-op for Signal and Meta: %v..%v", got.LastRead, got.ReadUpTo)
+	}
+	if n := currentFake().readRecs.Load(); n != 3 {
+		t.Fatalf("network got %d read receipts, want 3", n)
+	}
+	// No connector here takes "mark as unread"; it answers unsupported rather than pretending.
+	if r := h.command(map[string]any{"cmd": "mark_unread", "chat": "dm-alice"}); r["ok"] != false || r["error"] != "unsupported" {
+		t.Fatalf("mark_unread: %v", r)
+	}
+}
+
 func TestUnsupportedVerbsAnswerUnsupported(t *testing.T) {
 	h := serve(t, t.TempDir(), func() *fakeConnector { return &fakeConnector{minimal: true} })
 	h.loginPhone()
@@ -624,6 +692,7 @@ func TestUnsupportedVerbsAnswerUnsupported(t *testing.T) {
 		{"cmd": "unsend", "chat": "dm-alice", "target": "m1"},
 		{"cmd": "send", "chat": "dm-alice", "text": "x", "reply_to": "m1"},
 		{"cmd": "send_file", "chat": "dm-alice", "path": path},
+		{"cmd": "mark_read", "chat": "dm-alice"},
 	} {
 		r := h.command(cmd)
 		if r["ok"] != false || r["error"] != "unsupported" {

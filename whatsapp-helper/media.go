@@ -19,7 +19,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Photos and videos are fetched from WhatsApp's own media servers, the way the phone and every
+// Photos, videos and voice notes are fetched from WhatsApp's own media servers, the way the phone and every
 // other linked device fetch them: the message carries a URL and a key, the bytes come back encrypted, and the
 // helper decrypts them with that key. The request names the file and nothing about the person.
 // It is part of the one WhatsApp connection CLAUDE.md sanctions, not a sixth network call.
@@ -29,8 +29,10 @@ import (
 // and memory on a file the person may never open.
 const MaxVideoBytes = 100 * 1024 * 1024
 
-// keepMedia stores a photo's or video's download details on the row record just wrote, and wakes
-// the downloader when it is recent enough (and, for a video, small enough) to queue.
+// keepMedia stores a photo's, video's or voice note's download details on the row record just
+// wrote, and wakes the downloader when it is recent enough (and, for a video, small enough) to
+// queue. A voice note is a few hundred kilobytes of Ogg Opus, which macOS plays and transcribes
+// as it is.
 func (h *Helper) keepMedia(ctx context.Context, m Message, content *waE2E.Message) {
 	var media proto.Message
 	var mime string
@@ -43,6 +45,9 @@ func (h *Helper) keepMedia(ctx context.Context, m Message, content *waE2E.Messag
 		video := content.GetVideoMessage()
 		media, mime = video, videoMime(video.GetMimetype())
 		queue = queue && video.GetFileLength() <= MaxVideoBytes
+	case content.GetAudioMessage() != nil:
+		audio := content.GetAudioMessage()
+		media, mime = audio, audioMime(audio.GetMimetype())
 	default:
 		return
 	}
@@ -79,14 +84,31 @@ func isVideoMime(mime string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(mime)), "video/")
 }
 
+// audioMime keeps a voice note's stored MIME type an audio one, so it reads back as an
+// AudioMessage. WhatsApp's own voice notes are Ogg Opus; that is the type a phone that left it
+// out meant.
+func audioMime(mime string) string {
+	if isAudioMime(mime) {
+		return mime
+	}
+	return "audio/ogg; codecs=opus"
+}
+
+func isAudioMime(mime string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(mime)), "audio/")
+}
+
 // mediaMessage reads stored download details back as the message kind they came from: a
-// VideoMessage for a video, an ImageMessage for everything else (every row stored before videos
-// were kept is a photo).
+// VideoMessage for a video, an AudioMessage for a voice note, an ImageMessage for everything else
+// (every row stored before videos were kept is a photo).
 func mediaMessage(raw []byte, mime string) (downloadableMedia, error) {
 	var m downloadableMedia
-	if isVideoMime(mime) {
+	switch {
+	case isVideoMime(mime):
 		m = &waE2E.VideoMessage{}
-	} else {
+	case isAudioMime(mime):
+		m = &waE2E.AudioMessage{}
+	default:
 		m = &waE2E.ImageMessage{}
 	}
 	if err := proto.Unmarshal(raw, m); err != nil {
@@ -108,6 +130,8 @@ func withDirectPath(m downloadableMedia, path string) {
 	case *waE2E.VideoMessage:
 		v.DirectPath = proto.String(path)
 	case *waE2E.ImageMessage:
+		v.DirectPath = proto.String(path)
+	case *waE2E.AudioMessage:
 		v.DirectPath = proto.String(path)
 	}
 }
@@ -226,9 +250,18 @@ func mediaExtension(mime string) string {
 		return ".3gp"
 	case "video/webm":
 		return ".webm"
+	case "audio/mp4", "audio/x-m4a":
+		return ".m4a"
+	case "audio/mpeg":
+		return ".mp3"
+	case "audio/aac":
+		return ".aac"
 	default:
 		if isVideoMime(mime) {
 			return ".mp4"
+		}
+		if isAudioMime(mime) {
+			return ".ogg"
 		}
 		return ".jpg"
 	}
@@ -237,7 +270,8 @@ func mediaExtension(mime string) string {
 // permanentMediaError is true when WhatsApp says the file is gone, or the message never carried
 // a way to fetch it. Retrying either only fails again.
 func permanentMediaError(err error) bool {
-	return errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) ||
+	return errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) ||
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) ||
 		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) ||
 		errors.Is(err, whatsmeow.ErrNoURLPresent) ||
 		errors.Is(err, whatsmeow.ErrFileLengthMismatch) ||
@@ -247,9 +281,12 @@ func permanentMediaError(err error) bool {
 }
 
 // expiredMediaError is true when WhatsApp's servers no longer hold the file. The sender's phone
-// usually still has it and can upload it again.
+// usually still has it and can upload it again. 403 is how WhatsApp answers an expired download
+// address, and whatsmeow stops on it like 404 and 410; until build 138 the helper counted it as a
+// passing failure and never asked for the re-upload.
 func expiredMediaError(err error) bool {
-	return errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) ||
+	return errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) ||
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) ||
 		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410)
 }
 
@@ -282,6 +319,46 @@ func (h *Helper) askReupload(ctx context.Context, chatJID, id string) bool {
 	if err := h.client.SendMediaRetryReceipt(ctx, info, media.GetMediaKey()); err != nil {
 		_ = h.messages.MediaFailed(ctx, chatJID, id, true)
 	}
+	return true
+}
+
+// fetchOnView is the fetch_media command: Bartleby asks for the photos a chat shows without a
+// file when the chat is opened. Photos with download details are queued now; for photos with
+// none, the phone is asked once per chat per serve for that chat's history (a message to the
+// person's own phone, never to anyone else), in the background so other commands aren't held.
+func (h *Helper) fetchOnView(ctx context.Context, id, chat string, ids []string) map[string]any {
+	queued, bare, err := h.messages.FetchOnView(ctx, chat, ids)
+	if err != nil {
+		return map[string]any{"event": "result", "id": id, "ok": false, "error": err.Error()}
+	}
+	if len(queued) > 0 {
+		h.wakeMedia()
+	}
+	if len(bare) > 0 && h.claimHistoryRequest(chat) {
+		go func() {
+			newest, err := h.messages.NewestTimestamp(ctx, chat, bare)
+			if err != nil || newest == 0 {
+				return
+			}
+			if anchor, found, err := h.messages.MessageAfter(ctx, chat, newest); err == nil && found {
+				h.requestHistory(ctx, anchor)
+			}
+		}()
+	}
+	return map[string]any{"event": "result", "id": id, "ok": true, "queued": len(queued), "asked": len(bare)}
+}
+
+// claimHistoryRequest reports whether this chat's history may be asked for now, and records it.
+func (h *Helper) claimHistoryRequest(chat string) bool {
+	h.historyAskedMu.Lock()
+	defer h.historyAskedMu.Unlock()
+	if h.historyAsked == nil {
+		h.historyAsked = map[string]bool{}
+	}
+	if h.historyAsked[chat] {
+		return false
+	}
+	h.historyAsked[chat] = true
 	return true
 }
 

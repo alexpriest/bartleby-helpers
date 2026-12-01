@@ -279,7 +279,7 @@ func TestReactionTargetMigratesASchemaTwoStore(t *testing.T) {
 	if err := s.db.QueryRow(`SELECT target_id FROM message WHERE id = 'old'`).Scan(&target); err != nil || target != "" {
 		t.Fatalf("legacy target = %q err=%v", target, err)
 	}
-	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version); err != nil || version != "5" {
+	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version); err != nil || version != "6" {
 		t.Fatalf("schema_version = %q err=%v", version, err)
 	}
 }

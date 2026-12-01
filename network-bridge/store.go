@@ -15,7 +15,13 @@ import (
 // bartleby-wa's schema 4, so one Swift reader serves both (docs/network-bridge-spec.md).
 type MessageStore struct {
 	db *sql.DB
+	// historySince, when set, is the person's import cutoff in milliseconds (HistoryLimit):
+	// nothing older becomes a row.
+	historySince int64
 }
+
+// SetHistorySince sets the import cutoff; 0 keeps everything.
+func (s *MessageStore) SetHistorySince(ms int64) { s.historySince = ms }
 
 // SchemaVersion is what meta.schema_version says. Bartleby refuses a store it does not know.
 const SchemaVersion = "bridge-1"
@@ -115,6 +121,9 @@ type Message struct {
 // It reports whether the row was new, so a backfill replaying a message already seen live does
 // not announce it twice. A replay never undoes an edit or a deletion already recorded.
 func (s *MessageStore) Put(ctx context.Context, m Message) (bool, error) {
+	if s.historySince > 0 && m.Timestamp > 0 && m.Timestamp < s.historySince {
+		return false, nil
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -207,6 +216,17 @@ func (s *MessageStore) Get(ctx context.Context, chat, id string) (Message, bool,
 }
 
 // MessageTime is a stored message's instant.
+// NewestMessage is the newest message row in a chat a person could read: not a reaction, not an
+// "unsupported" placeholder. Its ID and time.
+func (s *MessageStore) NewestMessage(ctx context.Context, chat string) (string, int64, bool) {
+	var id string
+	var at int64
+	err := s.db.QueryRowContext(ctx, `SELECT id, timestamp FROM message
+		WHERE chat_jid = ? AND kind != 'reaction' AND kind != 'unsupported'
+		ORDER BY timestamp DESC LIMIT 1`, chat).Scan(&id, &at)
+	return id, at, err == nil
+}
+
 func (s *MessageStore) MessageTime(ctx context.Context, chat, id string) (int64, bool) {
 	var t int64
 	if err := s.db.QueryRowContext(ctx,

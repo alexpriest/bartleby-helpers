@@ -86,7 +86,7 @@ func checkStores(dir string) error {
 	return nil
 }
 
-func bridgeConfig() *bridgeconfig.BridgeConfig {
+func bridgeConfig(history HistoryLimit) *bridgeconfig.BridgeConfig {
 	return &bridgeconfig.BridgeConfig{
 		// No message Bartleby sends can be mistaken for a bridge command.
 		CommandPrefix:                 commandPrefix,
@@ -103,14 +103,7 @@ func bridgeConfig() *bridgeconfig.BridgeConfig {
 		Permissions: bridgeconfig.PermissionConfig{
 			string(localUserMXID): &adminPermissions,
 		},
-		Backfill: bridgeconfig.BackfillConfig{
-			Enabled:              true,
-			MaxInitialMessages:   BackfillMessagesPerChat,
-			MaxCatchupMessages:   BackfillMessagesPerChat,
-			UnreadHoursThreshold: 720,
-			Threads:              bridgeconfig.BackfillThreadsConfig{MaxInitialMessages: 0},
-			Queue:                bridgeconfig.BackfillQueueConfig{Enabled: false, Manual: false},
-		},
+		Backfill: history.backfillConfig(),
 	}
 }
 
@@ -126,7 +119,7 @@ const commandPrefix = "\x00bartleby-no-commands"
 func newCommands(br *bridgev2.Bridge) bridgev2.CommandProcessor { return commands.NewProcessor(br) }
 
 // Open makes the bridge for one network directory. It does not connect to anything.
-func Open(ctx context.Context, n *Network, dir string, secrets Secrets, out *Emitter, log zerolog.Logger) (*Helper, error) {
+func Open(ctx context.Context, n *Network, dir string, secrets Secrets, history HistoryLimit, out *Emitter, log zerolog.Logger) (*Helper, error) {
 	if err := checkStores(dir); err != nil {
 		return nil, err
 	}
@@ -150,13 +143,14 @@ func Open(ctx context.Context, n *Network, dir string, secrets Secrets, out *Emi
 		_ = rawDB.Close()
 		return nil, err
 	}
+	store.SetHistorySince(history.SinceMS)
 	h := &Helper{
 		network: n, dir: dir, out: out, store: store, conn: conn, bridgeDB: rawDB,
 		unavailable: unavailable, done: make(chan int, 1),
 	}
 	h.adapter = NewAdapter(dir, store, out)
 	h.adapter.onBridgeState = h.onBridgeState
-	h.br = bridgev2.NewBridge(networkid.BridgeID("bartleby-"+n.Name), db, log, bridgeConfig(), h.adapter,
+	h.br = bridgev2.NewBridge(networkid.BridgeID("bartleby-"+n.Name), db, log, bridgeConfig(history), h.adapter,
 		privateNetwork{conn}, newCommands)
 	// After NewBridge, which runs the connector's Init: Instagram's setter writes into a message
 	// converter Init makes, and panics before it. mautrix's own Matrix connector calls it at the
@@ -361,7 +355,7 @@ func (h *Helper) run(ctx context.Context, cmd Command) map[string]any {
 	case "login_cancel":
 		h.cancelLogin()
 		return result(cmd.ID, true)
-	case "send", "send_file", "react", "edit", "unsend":
+	case "send", "send_file", "react", "edit", "unsend", "mark_read", "mark_unread":
 		if h.unavailable != "" {
 			return failure(cmd.ID, "login unavailable: "+h.unavailable)
 		}
@@ -384,6 +378,10 @@ func (h *Helper) run(ctx context.Context, cmd Command) map[string]any {
 			return h.edit(ctx, login, portal, cmd)
 		case "unsend":
 			return h.unsend(ctx, login, portal, cmd)
+		case "mark_read":
+			return h.markRead(ctx, login, portal, cmd)
+		case "mark_unread":
+			return h.markUnread(ctx, login, portal, cmd)
 		}
 	}
 	return failure(cmd.ID, "unknown command: "+cmd.Cmd)
@@ -779,6 +777,97 @@ func (h *Helper) sendContent(ctx context.Context, login *bridgev2.UserLogin, por
 	return r
 }
 
+// markRead marks the chat read on the person's own account through the connector's own
+// read-receipt handler, which is what opening the chat in the network's app does (Alex,
+// 2026-11-30, "Build it for Dec 1"). Signal and Instagram honour the account's read-receipt
+// setting; Telegram and Messenger have no such setting, so the sender sees it. bridgev2 keeps the
+// person's last read point per chat (user_portal.last_read); this reads from there to the
+// chat's newest message, the way bridgev2's own receipt path does.
+func (h *Helper) markRead(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal, cmd Command) map[string]any {
+	rr, ok := login.Client.(bridgev2.ReadReceiptHandlingNetworkAPI)
+	if !ok {
+		return failure(cmd.ID, errUnsupported)
+	}
+	chat := chatJID(portal.PortalKey)
+	last, err := h.br.DB.Message.GetLastNonFakePartAtOrBeforeTime(ctx, portal.PortalKey, time.Now().Add(time.Minute))
+	if err != nil {
+		return failure(cmd.ID, err.Error())
+	}
+	// The newest row Bartleby holds may be a moment ahead of bridgev2's own record of it.
+	newestID, newestAt, hasNewest := h.store.NewestMessage(ctx, chat)
+	if hasNewest && (last == nil || newestAt > last.Timestamp.UnixMilli()) {
+		if part, err := h.targetPart(ctx, portal, newestID); err == nil && part != nil {
+			last = part
+		}
+	}
+	if last == nil {
+		return failure(cmd.ID, "nothing to mark read")
+	}
+	up, err := h.br.DB.UserPortal.GetOrCreate(ctx, login.UserLogin, portal.PortalKey)
+	if err != nil {
+		return failure(cmd.ID, err.Error())
+	}
+	evt := &bridgev2.MatrixReadReceipt{
+		Portal: portal, EventID: last.MXID, ExactMessage: last,
+		ReadUpTo: last.Timestamp, LastRead: up.LastRead,
+		Receipt: event.ReadReceipt{Timestamp: time.Now()},
+	}
+	// Signal and Meta read only what lies after LastRead, and treat a zero LastRead as five
+	// seconds before the newest message. A chat this account never read here starts from the
+	// oldest message the bridge holds, and a chat marked unread since starts just before the
+	// newest one, so the mark is never a silent no-op.
+	switch {
+	case evt.LastRead.IsZero():
+		evt.LastRead = last.Timestamp.Add(-readBackLimit)
+	case !evt.ReadUpTo.After(evt.LastRead):
+		evt.LastRead = evt.ReadUpTo.Add(-time.Millisecond)
+	}
+	if err := rr.HandleMatrixReadReceipt(ctx, evt); err != nil {
+		return failure(cmd.ID, err.Error())
+	}
+	up.LastRead = evt.ReadUpTo
+	if err := h.br.DB.UserPortal.Put(ctx, up); err != nil {
+		h.out.Error(cmd.ID, "marked read, but not recorded: "+err.Error())
+	}
+	through := last.Timestamp.UnixMilli()
+	if hasNewest && newestAt > through {
+		through = newestAt
+	}
+	if state, err := h.store.MarkRead(ctx, chat, through); err == nil {
+		h.out.Emit(map[string]any{"event": "read_state", "read_state": state})
+	}
+	r := result(cmd.ID, true)
+	r["chat"] = chat
+	return r
+}
+
+// readBackLimit bounds how far back a first mark reaches.
+const readBackLimit = 30 * 24 * time.Hour
+
+// markUnread sets "mark as unread" on the person's own account, which the people in the chat
+// never see. Of the bridged networks only LinkedIn's connector takes it; the rest answer
+// unsupported.
+func (h *Helper) markUnread(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal, cmd Command) map[string]any {
+	mu, ok := login.Client.(bridgev2.MarkedUnreadHandlingNetworkAPI)
+	if !ok {
+		return failure(cmd.ID, errUnsupported)
+	}
+	content := &event.MarkedUnreadEventContent{Unread: true}
+	err := mu.HandleMarkedUnread(ctx, &bridgev2.MatrixMarkedUnread{
+		MatrixEventBase: bridgev2.MatrixEventBase[*event.MarkedUnreadEventContent]{Portal: portal, Content: content},
+	})
+	if err != nil {
+		return failure(cmd.ID, err.Error())
+	}
+	chat := chatJID(portal.PortalKey)
+	if state, err := h.store.SetMarkedUnread(ctx, chat, true); err == nil {
+		h.out.Emit(map[string]any{"event": "read_state", "read_state": state})
+	}
+	r := result(cmd.ID, true)
+	r["chat"] = chat
+	return r
+}
+
 func (h *Helper) partFor(ctx context.Context, ids ...id.EventID) *database.Message {
 	for _, mxid := range ids {
 		if mxid == "" {
@@ -795,12 +884,12 @@ func (h *Helper) react(ctx context.Context, login *bridgev2.UserLogin, portal *b
 	if _, ok := login.Client.(bridgev2.ReactionHandlingNetworkAPI); !ok {
 		return failure(cmd.ID, errUnsupported)
 	}
-	if cmd.Emoji == "" {
-		return failure(cmd.ID, "no emoji given")
-	}
 	target, err := h.targetPart(ctx, portal, cmd.Target)
 	if err != nil {
 		return failure(cmd.ID, err.Error())
+	}
+	if cmd.Emoji == "" {
+		return h.unreact(ctx, login, portal, cmd, target)
 	}
 	content := &event.ReactionEventContent{RelatesTo: event.RelatesTo{Type: event.RelAnnotation, EventID: target.MXID, Key: cmd.Emoji}}
 	res, evt := h.queue(ctx, portal, event.EventReaction, content)
@@ -829,6 +918,51 @@ func (h *Helper) react(ctx context.Context, login *bridgev2.UserLogin, portal *b
 	r := result(cmd.ID, true)
 	r["message_id"] = row.ID
 	r["chat"] = row.ChatJID
+	return r
+}
+
+// unreact takes the person's own reaction off a message, the way a Matrix client does: it redacts
+// the reaction event, and bridgev2 asks the network to remove it. An empty emoji means this,
+// matching bartleby-discord and bartleby-wa.
+func (h *Helper) unreact(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal, cmd Command, target *database.Message) map[string]any {
+	key := portal.PortalKey
+	chat := chatJID(key)
+	targetRow := h.adapter.rowForPart(ctx, key, target.ID, target.PartID)
+	own := map[networkid.UserID]bool{networkid.UserID(login.ID): true}
+	if stored, err := h.store.query(ctx, `WHERE chat_jid = ? AND kind = 'reaction' AND target_id = ? AND from_me = 1`, chat, targetRow); err == nil {
+		for _, r := range stored {
+			own[networkid.UserID(r.SenderJID)] = true
+		}
+	}
+	reactions, err := h.br.DB.Reaction.GetAllToMessagePart(ctx, key.Receiver, target.ID, target.PartID)
+	if err != nil {
+		return failure(cmd.ID, err.Error())
+	}
+	removed, sender := 0, ""
+	for _, r := range reactions {
+		if r.MXID == "" || !(r.SenderMXID == localUserMXID || own[r.SenderID]) {
+			continue
+		}
+		res, _ := h.queue(ctx, portal, event.EventRedaction, &event.RedactionEventContent{Redacts: r.MXID})
+		if !res.ok {
+			return failure(cmd.ID, firstNonEmpty(res.err, "removing the reaction failed"))
+		}
+		removed++
+		sender = string(r.SenderID)
+	}
+	if removed == 0 {
+		return failure(cmd.ID, "you haven't reacted to that message")
+	}
+	row := Message{
+		ChatJID: chat, ID: reactionRowID(targetRow, sender), SenderJID: sender, FromMe: true,
+		Timestamp: time.Now().UnixMilli(), Kind: "reaction", Text: "", TargetID: targetRow,
+	}
+	if _, err := h.store.Put(ctx, row); err != nil {
+		h.out.Error(cmd.ID, "removed, but not stored: "+err.Error())
+	}
+	r := result(cmd.ID, true)
+	r["message_id"] = row.ID
+	r["chat"] = chat
 	return r
 }
 

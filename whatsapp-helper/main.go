@@ -5,8 +5,9 @@
 // mode. It writes everything it receives into messages.sqlite, which Bartleby reads read-only,
 // the way it reads chat.db.
 //
-// What it never does: send a read receipt (blue ticks), a typing indicator or an "online"
-// presence, or send anything Bartleby did not explicitly ask it to send. The delivery receipts
+// What it never does: send a read receipt (blue ticks) or a typing indicator, announce "online"
+// unless the person turned on Show me as online (the `presence` command, below), or send anything
+// Bartleby did not explicitly ask it to send. The delivery receipts
 // WhatsApp's protocol requires for an incoming message are the only traffic it originates on its
 // own.
 //
@@ -29,6 +30,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -171,6 +173,8 @@ type Helper struct {
 
 	ready     chan struct{}
 	readyOnce sync.Once
+	// wantsOnline is what the last `presence` command asked for; a reconnect repeats it.
+	wantsOnline atomic.Bool
 	// caughtUp closes once WhatsApp has delivered what arrived while this device was offline.
 	caughtUp     chan struct{}
 	caughtUpOnce sync.Once
@@ -220,6 +224,13 @@ func Open(ctx context.Context, dir string, history HistoryLimit, out *Emitter) (
 	}
 	h.client = whatsmeow.NewClient(device, nil)
 	h.client.AddEventHandler(h.handle)
+	// Hydrate request evidence from the existing local session before connecting.
+	if device.Contacts != nil {
+		h.copyContactNames(ctx)
+	}
+	if device.LIDs != nil {
+		h.mapStoredLIDs(ctx)
+	}
 	return h, nil
 }
 
@@ -307,6 +318,8 @@ type Command struct {
 	Caption string `json:"caption,omitempty"`
 	// IDs are the messages fetch_media asks for: the photos a chat shows without a file.
 	IDs []string `json:"ids,omitempty"`
+	// Available is what `presence` sets: online (true) or not (false).
+	Available bool `json:"available,omitempty"`
 }
 
 func (h *Helper) readCommands(ctx context.Context, stdin *os.File) {
@@ -323,12 +336,16 @@ func (h *Helper) readCommands(ctx context.Context, stdin *os.File) {
 			continue
 		}
 		switch cmd.Cmd {
+		case "accept", "report_spam":
+			h.out.Emit(h.requestCommand(ctx, cmd.ID, cmd.Cmd, cmd.Chat))
 		case "send":
 			h.out.Emit(h.send(ctx, cmd.ID, cmd.Chat, cmd.Text, cmd.ReplyTo))
 		case "react":
 			h.out.Emit(h.react(ctx, cmd.ID, cmd.Chat, cmd.Target, cmd.Emoji))
 		case "edit":
 			h.out.Emit(h.edit(ctx, cmd.ID, cmd.Chat, cmd.Target, cmd.Text))
+		case "leave_group":
+			h.out.Emit(h.leaveGroup(ctx, cmd.ID, cmd.Chat, h.client.LeaveGroup))
 		case "unsend":
 			h.out.Emit(h.unsend(ctx, cmd.ID, cmd.Chat, cmd.Target))
 		case "send_file":
@@ -339,6 +356,8 @@ func (h *Helper) readCommands(ctx context.Context, stdin *os.File) {
 			h.out.Emit(h.markUnread(ctx, cmd.ID, cmd.Chat))
 		case "fetch_media":
 			h.out.Emit(h.fetchOnView(ctx, cmd.ID, cmd.Chat, cmd.IDs))
+		case "presence":
+			h.out.Emit(h.setPresence(ctx, cmd.ID, cmd.Available))
 		case "status":
 			status := h.Status()
 			status["id"] = cmd.ID
@@ -501,6 +520,10 @@ func (h *Helper) handle(raw any) {
 		h.readyOnce.Do(func() { close(h.ready) })
 		h.out.Emit(map[string]any{"event": "connected", "jid": h.ownJID()})
 		go h.syncNames(ctx)
+		// A new connection starts offline; say online again only if the person asked for it.
+		if h.wantsOnline.Load() {
+			go func() { _ = h.client.SendPresence(ctx, types.PresenceAvailable) }()
+		}
 	case *events.OfflineSyncCompleted:
 		h.caughtUpOnce.Do(func() { close(h.caughtUp) })
 		h.out.Emit(map[string]any{"event": "caught_up", "count": evt.Count})
@@ -520,6 +543,11 @@ func (h *Helper) handle(raw any) {
 	case *events.ClientOutdated:
 		h.out.Emit(map[string]any{"event": "client_outdated"})
 		h.finish(6)
+	case *events.Contact:
+		if err := h.messages.SetAddressBookName(ctx, evt.JID.ToNonAD().String(), hasAddressBookName(evt.Action.GetFullName(), evt.Action.GetFirstName())); err != nil {
+			h.out.Error("", err.Error())
+		}
+		h.out.Emit(map[string]any{"event": "names"})
 	case *events.PushName:
 		h.rememberLID(ctx, evt.JID, evt.JIDAlt)
 		_ = h.messages.SetPushName(ctx, evt.JID.ToNonAD().String(), evt.NewPushName)
@@ -536,6 +564,27 @@ func (h *Helper) handle(raw any) {
 		if m, changed, _ := h.record(ctx, evt); changed {
 			h.out.Emit(map[string]any{"event": "message", "message": m})
 		}
+	case *events.ChatPresence:
+		// Someone typing, or stopping. Passed to Bartleby, stored nowhere. Receiving these asks
+		// nothing of WhatsApp: the helper still never sends presence, typing or "online". The
+		// person's own typing from their phone is dropped.
+		if evt.IsFromMe {
+			return
+		}
+		typing := evt.State == types.ChatPresenceComposing
+		kind := "text"
+		if evt.Media == types.ChatPresenceMediaAudio {
+			kind = "recording"
+		}
+		timeout := int64(0)
+		if typing {
+			// WhatsApp sends "paused" when they stop; this bounds a "paused" that never arrives.
+			timeout = 15000
+		}
+		h.out.Emit(map[string]any{
+			"event": "typing", "chat": evt.Chat.ToNonAD().String(), "sender": evt.Sender.ToNonAD().String(),
+			"typing": typing, "timeout_ms": timeout, "kind": kind,
+		})
 	case *events.HistorySync:
 		h.recordHistory(ctx, evt)
 		if evt.Data.GetSyncType() == waHistorySync.HistorySync_ON_DEMAND {
@@ -545,6 +594,11 @@ func (h *Helper) handle(raw any) {
 			}
 		}
 	case *events.JoinedGroup:
+		// JoinedGroup carries no event time. A replay cannot by itself clear a leave.
+		// For a previously left group, check current membership with the account.
+		if _, left, _ := h.messages.groupMembership(ctx, evt.JID.ToNonAD().String()); left {
+			go h.syncNames(ctx)
+		}
 		h.recordGroup(ctx, &evt.GroupInfo)
 		h.out.Emit(map[string]any{"event": "names"})
 	case *events.GroupInfo:
@@ -609,10 +663,14 @@ func (h *Helper) handle(raw any) {
 // nothing to anyone in a chat.
 func (h *Helper) syncNames(ctx context.Context) {
 	h.copyContactNames(ctx)
+	snapshotAt := time.Now()
 	if groups, err := h.client.GetJoinedGroups(ctx); err != nil {
 		h.out.Error("", "read group names: "+err.Error())
 	} else {
 		for _, g := range groups {
+			if _, err := h.messages.recordGroupJoin(ctx, g.JID.ToNonAD().String(), snapshotAt); err != nil {
+				h.out.Error("", "record group membership: "+err.Error())
+			}
 			h.recordGroup(ctx, g)
 		}
 		h.mapStoredLIDs(ctx)
@@ -679,6 +737,10 @@ func (h *Helper) copyContactNames(ctx context.Context) {
 		return
 	}
 	for jid, c := range contacts {
+		if err := h.messages.SetAddressBookName(ctx, jid.ToNonAD().String(), hasAddressBookName(c.FullName, c.FirstName)); err != nil {
+			h.out.Error("", "store address-book name: "+err.Error())
+			return
+		}
 		name := c.FullName
 		if name == "" {
 			name = c.PushName
@@ -694,6 +756,11 @@ func (h *Helper) record(ctx context.Context, evt *events.Message) (m Message, ch
 	content, id := evt.Message, evt.Info.ID
 	h.rememberLID(ctx, evt.Info.Sender, evt.Info.SenderAlt)
 	chat := evt.Info.Chat.ToNonAD().String()
+	if h.device != nil && h.device.Contacts != nil && !evt.Info.IsGroup && !evt.Info.IsFromMe {
+		if c, err := h.device.Contacts.GetContact(ctx, evt.Info.Chat.ToNonAD()); err == nil {
+			_ = h.messages.SetAddressBookName(ctx, chat, hasAddressBookName(c.FullName, c.FirstName))
+		}
+	}
 	at := millis(evt.Info.Timestamp)
 	if p := content.GetProtocolMessage(); p != nil {
 		switch p.GetType() {
@@ -750,6 +817,24 @@ func (h *Helper) record(ctx context.Context, evt *events.Message) (m Message, ch
 	}
 	content = UnwrapContent(content)
 	kind, text, ok := Summarize(content)
+	if evt.IsViewOnce {
+		kind, text, ok = "view_once", viewOnceSummary(content), true
+	}
+	if evt.IsEdit && content.GetProtocolMessage() == nil {
+		// whatsmeow already unwrapped editedMessage. Its event ID is the original ID.
+		if ok && id != "" {
+			found, err := h.messages.Edit(ctx, chat, id, text, at)
+			if err != nil {
+				h.out.Error("", "store edit: "+err.Error())
+				return Message{}, false, false
+			}
+			if found {
+				stored, _, _ := h.messages.Get(ctx, chat, id)
+				return stored, true, false
+			}
+		}
+		return Message{}, false, false
+	}
 	if !ok || id == "" {
 		return Message{}, false, false
 	}
@@ -764,7 +849,9 @@ func (h *Helper) record(ctx context.Context, evt *events.Message) (m Message, ch
 		h.out.Error("", "store message: "+err.Error())
 		return m, false, false
 	}
-	h.keepMedia(ctx, m, content)
+	if kind != "view_once" {
+		h.keepMedia(ctx, m, content)
+	}
 	return m, isNew, isNew
 }
 
@@ -946,4 +1033,53 @@ func lockDir(dir string) (func(), error) {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		_ = f.Close()
 	}, nil
+}
+
+// setPresence is Settings → Networks → WhatsApp → Show me as online (Alex, 2026-12-01). WhatsApp
+// sends typing only to a device that says it is online, so this is the price of typing dots, and
+// the person chooses it. Bartleby asks for available only while it is the front app and the
+// switch is on, and for unavailable otherwise. Off, this is never sent and the helper stays as it
+// always was: never online.
+func (h *Helper) setPresence(ctx context.Context, id string, available bool) map[string]any {
+	h.wantsOnline.Store(available)
+	if h.client == nil || !h.client.IsConnected() {
+		// Remembered; sent when the connection comes up.
+		return map[string]any{"event": "result", "id": id, "ok": true}
+	}
+	state := types.PresenceUnavailable
+	if available {
+		state = types.PresenceAvailable
+	}
+	if err := h.client.SendPresence(ctx, state); err != nil {
+		return map[string]any{"event": "result", "id": id, "ok": false, "error": err.Error()}
+	}
+	return map[string]any{"event": "result", "id": id, "ok": true}
+}
+
+func (h *Helper) leaveGroup(ctx context.Context, id, chat string, leave func(context.Context, types.JID) error) map[string]any {
+	r := map[string]any{"event": "result", "id": id, "ok": false}
+	jid, err := types.ParseJID(chat)
+	if err != nil || jid.Server != types.GroupServer || jid.User == "" || jid.ToNonAD().String() != chat {
+		r["error"] = "not a WhatsApp group"
+		return r
+	}
+	group, left, err := h.messages.groupMembership(ctx, chat)
+	if err != nil || !group {
+		r["error"] = "not a stored group on this account"
+		return r
+	}
+	if !left {
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if err := leave(ctx, jid); err != nil {
+			r["error"] = err.Error()
+			return r
+		}
+		if err := h.messages.recordGroupLeave(context.WithoutCancel(ctx), chat, time.Now()); err != nil {
+			r["error"] = "Left group, but couldn't save the membership change: " + err.Error()
+			return r
+		}
+	}
+	r["ok"], r["chat"] = true, chat
+	return r
 }

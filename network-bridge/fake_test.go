@@ -65,7 +65,9 @@ func (f *fakeConnector) Start(ctx context.Context) error { return nil }
 func (f *fakeConnector) GetName() bridgev2.BridgeName {
 	return bridgev2.BridgeName{DisplayName: "Fake", NetworkID: "fake", BeeperBridgeType: "fake", DefaultCommandPrefix: "!fake"}
 }
-func (f *fakeConnector) GetDBMetaTypes() database.MetaTypes { return database.MetaTypes{} }
+func (f *fakeConnector) GetDBMetaTypes() database.MetaTypes {
+	return database.MetaTypes{Ghost: func() any { return &map[string]any{} }}
+}
 
 // GetCapabilities asks for implicit read receipts, as Meta and Signal do. The helper must turn
 // that off.
@@ -352,4 +354,14 @@ func remoteEdit(chat networkid.PortalID, sender bridgev2.EventSender, target, bo
 			}}}, nil
 		},
 	}
+}
+
+func (c *fullClient) HandleMatrixMembership(ctx context.Context, m *bridgev2.MatrixMembershipChange) (*bridgev2.MatrixMembershipResult, error) {
+	if m.Portal.ID == "refused-group" {
+		return nil, errors.New("provider refused leave")
+	}
+	if m.Type != bridgev2.Leave || m.Target != c.login || m.Portal.ID != "book-club" || m.Event.GetStateKey() != string(localUserMXID) {
+		return nil, errors.New("wrong membership change")
+	}
+	return nil, nil
 }

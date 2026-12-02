@@ -14,7 +14,7 @@ The contract is `docs/network-bridge-spec.md`. Read it before you change anythin
 | `main.go` | Flags, verbs, the directory lock, `--config` secrets, the NDJSON emitter. |
 | `bridge.go` | The bridge: config, login flows, `serve` commands, the two-database rule, logout. |
 | `adapter.go` | The local `MatrixConnector` / `MatrixAPI`: rows, events, media, the double puppet. |
-| `store.go` | `messages.sqlite` (schema `bridge-1`). |
+| `store.go` | `messages.sqlite` (schema `bridge-2`). |
 | `networks.go` | The network registry, connector config, and `privateNetwork` (forces `ImplicitReadReceipts` off). |
 | `net_*.go` | One network per file, each behind its build tag. |
 | `fake_test.go`, `bridge_test.go` | An in-memory fake connector and the end-to-end tests. |
@@ -116,3 +116,64 @@ connector only upgrades its own tables and nothing connects.
 Every connector is AGPL-3.0, mautrix-go is MPL-2.0, and libsignal is AGPL-3.0. So
 `bartleby-bridge` is AGPL-3.0 and must ship with its source offered. Bartleby talks to it only
 over stdin/stdout and files, and never links it.
+
+## Message requests
+
+The chat schema is `bridge-2`. `chat.message_request` is an integer boolean exposed as
+`message_request` in chat events and chat-list output. Existing stores gain the column with
+`ALTER TABLE`; messages and chat state remain intact. `request_accepted` records an explicit
+local acceptance so future messages, state updates, and restarts cannot undo that decision.
+Sending also clears the flag. Existing bridgev2 portal flags are copied on startup, and
+`m.bridge` / `uk.half-shot.bridge` channel state updates keep them current.
+
+Telegram uses only data the connector already stores. For a DM, the other user's
+`GhostMetadata.SourceIsContact` must be false (an absent value means false), the user must not
+be service account `777000`, and the chat must contain no `from_me` message. Bots are included.
+For a group or supergroup, there must be no `from_me` message and no sender seen in its stored
+messages may be a contact. When a ghost's membership/invite event adds the local user, its sender
+is kept as inviter evidence and must also not be a contact. Contact messages and own messages
+clear the flag. A join without an identified inviter supplies no inviter evidence. These are
+local heuristics, not Telegram's own request or spam status: an old group containing only
+noncontacts and no own messages can qualify. No peer-settings fetch, age test, or new API call
+is used. Service actions converted upstream into membership changes use the same inviter path;
+the adapter does not receive raw Telegram service-action objects.
+
+Commands on `serve` stdin:
+
+```json
+{"id":"accept-1","cmd":"accept","chat":"<chat id>"}
+{"id":"report-1","cmd":"report_spam","chat":"<chat id>"}
+```
+
+`accept` dispatches `BeeperAcceptMessageRequest` when the connector implements the interface;
+otherwise it accepts locally. Local acceptance is saved even if the network returns an error,
+and that error is returned as `ok:false`. It emits an updated chat event.
+
+`report_spam` is an explicit action. Successful DM reporting also blocks the user through the
+connector's block-user event with `ReportSpam:true`. A successful group action leaves through
+`HandleMatrixMembership` with `Leave` and the logged-in user as target; it does not report spam.
+Success removes the chat and its message rows from this helper's local message store and returns
+`action:"report_and_block"` or `action:"leave"` along with `chat` and `ok:true`. It keeps
+bridgev2's portal and message metadata. An error retains the local chat; a remote report may
+have partially succeeded (Telegram blocks before reporting). There is no automatic retry.
+
+| Network | Accept | `report_spam` on DM | `report_spam` on group |
+| --- | --- | --- | --- |
+| Signal | Remote + local | Report and block, when eligible received-message GUIDs exist | Leave only |
+| Telegram | Local | Report and block, subject to connector capabilities | Leave only, including supergroups/channels |
+| Messenger | Remote + local | Refuse | Leave only |
+| Instagram | Remote + local | Refuse | Leave only |
+| LinkedIn | Local | Refuse | Leave only |
+| X (`x`) | Remote + local | Refuse | Refuse; its membership handler supports invites only |
+| Bluesky | Local | Refuse | Refuse; no leave interface |
+
+Telegram forum topics refuse: the upstream membership handler would leave the entire parent
+group. Self chats and bot logins can also refuse a DM report when the connector's per-chat
+`ReportSpam` capability is false. Signal's reporter returns an error when no eligible received
+messages have server GUIDs. No connector in this table implements a block-only fallback for
+`report_spam`. Discord uses a separate helper and was outside this change.
+
+WhatsApp uses schema `7` in `tools/whatsapp-helper`: DMs only, no address-book full/first name
+for the JID or its mapped PN, and no own message. Push names are not contact evidence. Its
+local contact snapshot, LID mappings, incoming/outgoing messages and contact sync update the
+flag. `accept` is local and persistent; `report_spam` refuses for every chat kind.

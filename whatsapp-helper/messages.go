@@ -23,6 +23,10 @@ type MessageStore struct {
 }
 
 const messageSchema = `
+CREATE TABLE IF NOT EXISTS left_group (
+	jid TEXT PRIMARY KEY,
+	left_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS chat (
 	jid             TEXT PRIMARY KEY,
 	name            TEXT NOT NULL DEFAULT '',
@@ -93,7 +97,16 @@ func OpenMessageStore(path string) (*MessageStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("add edits and replies: %w", err)
 	}
-	return &MessageStore{db: db}, nil
+	if err := migrateRequests(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	store := &MessageStore{db: db}
+	if err := store.refreshRequests(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return store, nil
 }
 
 // migrateReadState adds schema 2's read-state columns to a store made by schema 1.
@@ -553,7 +566,13 @@ func (s *MessageStore) Put(ctx context.Context, m Message, isGroup bool) (bool, 
 	); err != nil {
 		return false, err
 	}
-	return exists == 0, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	if err := s.refreshRequests(ctx, m.ChatJID); err != nil {
+		return false, err
+	}
+	return exists == 0, nil
 }
 
 // SetChatName records a name the phone or a history sync gave the chat. An empty name never
@@ -590,7 +609,10 @@ func (s *MessageStore) PutLID(ctx context.Context, lid, pn string) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO lid_map (lid, pn) VALUES (?, ?)
 		ON CONFLICT (lid) DO UPDATE SET pn = excluded.pn`, lid, pn)
-	return err
+	if err != nil {
+		return err
+	}
+	return s.refreshRequests(ctx, lid)
 }
 
 // UnmappedLIDs lists the privacy IDs the store holds, as senders or as chats, that lid_map
@@ -619,17 +641,19 @@ func (s *MessageStore) UnmappedLIDs(ctx context.Context) ([]string, error) {
 
 // Chat is one row of the chat list, newest first.
 type Chat struct {
-	JID           string `json:"jid"`
-	Name          string `json:"name"`
-	IsGroup       bool   `json:"is_group"`
-	LastMessageAt int64  `json:"last_message_at_ms"`
+	JID            string `json:"jid"`
+	Name           string `json:"name"`
+	IsGroup        bool   `json:"is_group"`
+	LastMessageAt  int64  `json:"last_message_at_ms"`
+	MessageRequest bool   `json:"message_request"`
 }
 
 func (s *MessageStore) Chats(ctx context.Context, limit int) ([]Chat, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT chat.jid, COALESCE(NULLIF(chat.name, ''), contact.push_name, ''), chat.is_group, chat.last_message_at
+		`SELECT chat.jid, COALESCE(NULLIF(chat.name, ''), contact.push_name, ''), chat.is_group, chat.last_message_at, chat.message_request
 		 FROM chat LEFT JOIN contact ON contact.jid = chat.jid
-		 ORDER BY chat.last_message_at DESC LIMIT ?`, limit)
+		 WHERE NOT EXISTS (SELECT 1 FROM left_group WHERE left_group.jid = chat.jid)
+		ORDER BY chat.last_message_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -638,7 +662,7 @@ func (s *MessageStore) Chats(ctx context.Context, limit int) ([]Chat, error) {
 	for rows.Next() {
 		var c Chat
 		var group int
-		if err := rows.Scan(&c.JID, &c.Name, &group, &c.LastMessageAt); err != nil {
+		if err := rows.Scan(&c.JID, &c.Name, &group, &c.LastMessageAt, &c.MessageRequest); err != nil {
 			return nil, err
 		}
 		c.IsGroup = group != 0
@@ -668,12 +692,9 @@ func (s *MessageStore) Messages(ctx context.Context, chat string, limit int) ([]
 	return out, rows.Err()
 }
 
-// Summarize turns WhatsApp's message protobuf into a kind and the text Bartleby shows. Kinds
-// Bartleby does not render yet still get a row, so nothing a person sent is silently dropped;
-// their kind names the protobuf field ("unsupported:eventMessage"), so the next person to look at
-// one can tell what it was. It returns ok=false for traffic that is not a message a person reads:
-// key distribution, protocol messages, poll votes, pins and the other bookkeeping WhatsApp's own
-// apps never draw as a bubble (ANT-1165).
+// Summarize names readable content and recovers display text. Unknown future protobuf fields
+// retain their name. Transport bookkeeping, album headers and updates handled on the original
+// row return ok=false. A view-once message is a summary, never downloadable media.
 func Summarize(msg *waE2E.Message) (kind, text string, ok bool) {
 	if msg == nil {
 		return "", "", false
@@ -681,6 +702,9 @@ func Summarize(msg *waE2E.Message) (kind, text string, ok bool) {
 	msg = UnwrapContent(msg)
 	if replacesShownMedia(msg) {
 		return "", "", false
+	}
+	if kind, text, ok := specialSummary(msg); ok {
+		return kind, text, true
 	}
 	switch {
 	case msg.GetConversation() != "":
@@ -691,8 +715,6 @@ func Summarize(msg *waE2E.Message) (kind, text string, ok bool) {
 		return "image", msg.GetImageMessage().GetCaption(), true
 	case msg.GetVideoMessage() != nil:
 		return "video", msg.GetVideoMessage().GetCaption(), true
-	case msg.GetPtvMessage() != nil:
-		return "video", "", true
 	case msg.GetAudioMessage() != nil:
 		return "audio", "", true
 	case msg.GetDocumentMessage() != nil:
@@ -701,12 +723,8 @@ func Summarize(msg *waE2E.Message) (kind, text string, ok bool) {
 		return "sticker", "", true
 	case msg.GetContactMessage() != nil:
 		return "contact", msg.GetContactMessage().GetDisplayName(), true
-	case msg.GetContactsArrayMessage() != nil:
-		return "contact", msg.GetContactsArrayMessage().GetDisplayName(), true
 	case msg.GetLocationMessage() != nil:
 		return "location", msg.GetLocationMessage().GetName(), true
-	case msg.GetLiveLocationMessage() != nil:
-		return "location", "", true
 	case msg.GetReactionMessage() != nil:
 		return "reaction", msg.GetReactionMessage().GetText(), true
 	case msg.GetPollCreationMessage() != nil:
@@ -735,17 +753,19 @@ func Summarize(msg *waE2E.Message) (kind, text string, ok bool) {
 	return "", "", false
 }
 
-// hiddenFields are the message kinds that are not something a person reads as a bubble. Each is
-// either folded into another message by WhatsApp's own apps (a vote, an RSVP, an encrypted
-// reaction, an album's header) or is bookkeeping (a pin, keep-in-chat, a call log).
+// hiddenFields are transport bookkeeping or updates folded into an existing message.
 var hiddenFields = map[string]bool{
 	"protocolMessage": true, "senderKeyDistributionMessage": true,
-	"pollUpdateMessage": true, "encReactionMessage": true, "encEventResponseMessage": true,
-	"eventResponseMessage": true, "pinInChatMessage": true, "keepInChatMessage": true,
+	"pollUpdateMessage": true, "encReactionMessage": true,
+	"editedMessage": true, "fastRatchetKeySenderKeyDistributionMessage": true,
 	"albumMessage": true, "messageHistoryBundle": true, "messageHistoryNotice": true,
-	"callLogMesssage": true, "encCommentMessage": true, "pollResultSnapshotMessage": true,
-	"pollResultSnapshotMessageV3": true, "requestPhoneNumberMessage": true,
-	"placeholderMessage": true, "botInvokeMessage": true, "statusMentionMessage": true,
+
+	"placeholderMessage": true, "botTaskMessage": true, "groupRootKeyShare": true,
+	"rootSecretDistributeMessage": true, "statusLinkPreviewMetadata": true, "chat": true,
+	"deviceSentMessage": true, "ephemeralMessage": true, "documentWithCaptionMessage": true,
+	"commentMessage": true, "associatedChildMessage": true, "statusMentionMessage": true,
+	"stickerSyncRmrMessage": true, "limitSharingMessage": true, "acp2SettingMessage": true,
+	"botPlatformRegistrationSuccessMessage": true, "botGroupParticipantMessage": true,
 }
 
 // firstContentField names the first populated field of the message other than its context info.
@@ -767,15 +787,38 @@ func firstContentField(msg *waE2E.Message) (string, bool) {
 // reads is the message inside. The wrapper's context info carries over when the inner message has
 // none, as UnwrapRaw does, so the association survives.
 func UnwrapContent(msg *waE2E.Message) *waE2E.Message {
-	for range 4 {
+	for range 16 {
 		var inner *waE2E.Message
 		switch {
+		case msg.GetDeviceSentMessage().GetMessage() != nil:
+			inner = msg.GetDeviceSentMessage().GetMessage()
+		case msg.GetEphemeralMessage().GetMessage() != nil:
+			inner = msg.GetEphemeralMessage().GetMessage()
+		case msg.GetDocumentWithCaptionMessage().GetMessage() != nil:
+			inner = msg.GetDocumentWithCaptionMessage().GetMessage()
 		case msg.GetAssociatedChildMessage().GetMessage() != nil:
 			inner = msg.GetAssociatedChildMessage().GetMessage()
 		case msg.GetCommentMessage().GetMessage() != nil:
 			inner = msg.GetCommentMessage().GetMessage()
 		default:
-			return msg
+			name, _ := firstContentField(msg)
+			switch name {
+			case "groupMentionedMessage", "lottieStickerMessage", "botInvokeMessage", "eventCoverImage",
+				"pollCreationOptionImageMessage", "groupStatusMentionMessage", "pollCreationMessageV4",
+				"groupStatusMessage", "groupStatusMessageV2", "botForwardedMessage", "spoilerMessage",
+				"newsletterScheduledMessage", "audioStickerMessage":
+				f := msg.ProtoReflect().Descriptor().Fields().ByName(protoreflect.Name(name))
+				wrapper := msg.ProtoReflect().Get(f).Message()
+				child := wrapper.Descriptor().Fields().ByName("message")
+				if child != nil && wrapper.Has(child) {
+					inner, _ = wrapper.Get(child).Message().Interface().(*waE2E.Message)
+				}
+				if inner == nil {
+					return &waE2E.Message{}
+				}
+			default:
+				return msg
+			}
 		}
 		if inner.GetMessageContextInfo() == nil && msg.GetMessageContextInfo() != nil {
 			inner.MessageContextInfo = msg.GetMessageContextInfo()
@@ -929,4 +972,24 @@ func ContextInfo(msg *waE2E.Message) *waE2E.ContextInfo {
 // QuotedID is the ID of the message this one replies to, or "".
 func QuotedID(msg *waE2E.Message) string {
 	return ContextInfo(msg).GetStanzaID()
+}
+
+func (s *MessageStore) groupMembership(ctx context.Context, jid string) (group, left bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT is_group, EXISTS (SELECT 1 FROM left_group WHERE jid = chat.jid)
+		FROM chat WHERE jid = ?`, jid).Scan(&group, &left)
+	return
+}
+
+func (s *MessageStore) recordGroupLeave(ctx context.Context, jid string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO left_group(jid, left_at) VALUES (?, ?)`, jid, at.UnixMilli())
+	return err
+}
+
+func (s *MessageStore) recordGroupJoin(ctx context.Context, jid string, at time.Time) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM left_group WHERE jid = ? AND left_at < ?`, jid, at.UnixMilli())
+	if err != nil {
+		return false, err
+	}
+	changed, err := result.RowsAffected()
+	return changed != 0, err
 }

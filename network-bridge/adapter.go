@@ -37,10 +37,11 @@ var errTooLarge = errors.New("file is larger than 50 MB")
 // Nothing in this file opens a socket. It implements bridgev2.MatrixConnector, and each intent
 // below implements bridgev2.MatrixAPI.
 type Adapter struct {
-	br    *bridgev2.Bridge
-	store *MessageStore
-	out   *Emitter
-	dir   string // the network directory; media paths are relative to it
+	isContact func(context.Context, string) (bool, error)
+	br        *bridgev2.Bridge
+	store     *MessageStore
+	out       *Emitter
+	dir       string // the network directory; media paths are relative to it
 
 	bot  *localIntent
 	user *localIntent
@@ -61,6 +62,9 @@ type statusResult struct {
 func NewAdapter(dir string, store *MessageStore, out *Emitter) *Adapter {
 	a := &Adapter{store: store, out: out, dir: dir, waiters: map[id.EventID]chan statusResult{}}
 	a.bot = &localIntent{a: a, mxid: botMXID, kind: intentBot}
+	if store.network == "telegram" {
+		store.refreshRequest = a.refreshTelegramRequest
+	}
 	a.user = &localIntent{a: a, mxid: localUserMXID, kind: intentUser}
 	return a
 }
@@ -213,6 +217,9 @@ func (a *Adapter) BatchSend(ctx context.Context, roomID id.RoomID, req *mautrix.
 		)
 		switch {
 		case extra.MessageMeta != nil:
+			if hiddenMatrixEvent(evt.Type.Type) {
+				continue
+			}
 			m := a.messageRow(ctx, key, evt.Type, &evt.Content, extra.MessageMeta, extra.PartIndex == 0, fromMe)
 			isNew, err = a.store.Put(ctx, m)
 			if m.Timestamp > newest {
@@ -276,11 +283,18 @@ func (a *Adapter) messageRow(ctx context.Context, key networkid.PortalKey, evtTy
 	if reply := a.rowForOptionalPart(ctx, key, &meta.ReplyTo); reply != "" {
 		m.ReplyTo, m.TargetID = reply, reply
 	}
+	if summarizeMatrixEvent(&m, evtType.Type, content) {
+		return m
+	}
+	if content == nil {
+		m.Kind = "unsupported:" + evtType.Type
+		return m
+	}
 	switch parsed := content.Parsed.(type) {
 	case *event.MessageEventContent:
 		a.summarizeInto(&m, evtType, parsed)
 	case *event.PollStartEventContent:
-		m.Kind, m.Text = "poll", parsed.PollStart.Question.Text
+		m.Kind, m.Text = "poll", parsed.PollStart.Question.GetText()
 	default:
 		m.Kind = "unsupported:" + evtType.Type
 	}
@@ -288,6 +302,10 @@ func (a *Adapter) messageRow(ctx context.Context, key networkid.PortalKey, evtTy
 }
 
 func (a *Adapter) summarizeInto(m *Message, evtType event.Type, c *event.MessageEventContent) {
+	if c.BeeperViewLimited != nil {
+		m.Kind, m.Text = "view_once", ""
+		return
+	}
 	caption := ""
 	if c.FileName != "" && c.Body != c.FileName {
 		caption = c.Body
@@ -296,7 +314,22 @@ func (a *Adapter) summarizeInto(m *Message, evtType event.Type, c *event.Message
 	switch {
 	case evtType == event.EventSticker || c.MsgType == event.MessageType(event.CapMsgSticker):
 		m.Kind, media = "sticker", true
-	case c.MsgType == event.MsgText || c.MsgType == event.MsgNotice || c.MsgType == event.MsgEmote || c.MsgType == "":
+	case c.MsgType == event.MsgEmote:
+		name := m.PushName
+		if name == "" {
+			name = m.SenderJID
+		}
+		if name == "" {
+			name = "Someone"
+		}
+		m.Kind, m.Text = "text", "* "+name+" "+c.Body
+	case c.MsgType == "m.server_notice":
+		m.Kind, m.Text = "notice", c.Body
+	case c.MsgType == event.MsgUnstableGallery:
+		m.Kind, m.Text = "album", c.Body
+	case c.MsgType == event.MsgVerificationRequest:
+		m.Kind, m.Text = "notice", "Verification request"
+	case c.MsgType == event.MsgText || c.MsgType == event.MsgNotice || c.MsgType == "":
 		m.Kind, m.Text = "text", c.Body
 	case c.MsgType == event.MsgImage:
 		m.Kind, m.Text, media = "image", caption, true
@@ -312,6 +345,9 @@ func (a *Adapter) summarizeInto(m *Message, evtType event.Type, c *event.Message
 		}
 	case c.MsgType == event.MsgLocation:
 		m.Kind, m.Text = "location", c.Body
+		if m.Text == "" {
+			m.Text = c.GeoURI
+		}
 	default:
 		m.Kind, m.Text = "unsupported:"+strings.TrimPrefix(string(c.MsgType), "m."), c.Body
 	}
@@ -394,7 +430,10 @@ func (a *Adapter) handleSend(ctx context.Context, in *localIntent, roomID id.Roo
 		if newContent == nil {
 			newContent = mc
 		}
-		probe := Message{}
+		probe := Message{SenderJID: string(extra.MessageMeta.SenderID)}
+		if contact, ok := a.store.GetContact(ctx, probe.SenderJID); ok {
+			probe.PushName = contact.PushName
+		}
 		a.summarizeInto(&probe, evtType, newContent)
 		at := extra.Timestamp.UnixMilli()
 		if at <= 0 {
@@ -405,6 +444,9 @@ func (a *Adapter) handleSend(ctx context.Context, in *localIntent, roomID id.Roo
 		} else if found {
 			a.out.Emit(map[string]any{"event": "edit", "chat": chat, "id": row})
 		}
+		return randomEventID(), nil
+	}
+	if hiddenMatrixEvent(evtType.Type) {
 		return randomEventID(), nil
 	}
 	m := a.messageRow(ctx, key, evtType, content, extra.MessageMeta, extra.PartIndex == 0, fromMe)
@@ -464,8 +506,11 @@ func (a *Adapter) createRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (i
 	}
 	info := ChatInfo{JID: chatJID(key), IsGroup: !req.IsDirect}
 	var avatar id.ContentURIString
+	var request bool
 	for _, st := range req.InitialState {
 		switch c := st.Content.Parsed.(type) {
+		case *event.BridgeEventContent:
+			request = c.Channel.MessageRequest
 		case *event.RoomNameEventContent:
 			info.Name = c.Name
 		case *event.RoomAvatarEventContent:
@@ -476,6 +521,7 @@ func (a *Adapter) createRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (i
 		if portal, err := a.br.GetExistingPortalByKey(ctx, key); err == nil && portal != nil {
 			info.IsGroup = portal.RoomType != database.RoomTypeDM
 			info.OtherUser = string(portal.OtherUserID)
+			request = portal.MessageRequest
 			if info.Name == "" {
 				info.Name = portal.Name
 			}
@@ -483,6 +529,14 @@ func (a *Adapter) createRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (i
 	}
 	if err := a.store.UpsertChat(ctx, info); err != nil {
 		return "", err
+	}
+	if err := a.store.SetMessageRequest(ctx, info.JID, request); err != nil {
+		return "", err
+	}
+	if a.store.refreshRequest != nil {
+		if err := a.store.refreshRequest(ctx, info.JID); err != nil {
+			return "", err
+		}
 	}
 	if path, ok := a.mediaPath(avatar); ok {
 		_ = a.store.SetChatAvatar(ctx, info.JID, path)
@@ -511,6 +565,14 @@ func (a *Adapter) handleState(ctx context.Context, roomID id.RoomID, evtType eve
 	}
 	jid := chatJID(key)
 	switch c := content.Parsed.(type) {
+	case *event.BridgeEventContent:
+		if evtType == event.StateBridge || evtType == event.StateHalfShotBridge {
+			_ = a.store.SetMessageRequest(ctx, jid, c.Channel.MessageRequest)
+			if a.store.refreshRequest != nil {
+				_ = a.store.refreshRequest(ctx, jid)
+			}
+			a.emitChat(ctx, jid)
+		}
 	case *event.RoomNameEventContent:
 		if evtType == event.StateRoomName && c.Name != "" {
 			_ = a.store.SetChatName(ctx, jid, c.Name)
@@ -619,6 +681,29 @@ func (i *localIntent) SendMessage(ctx context.Context, roomID id.RoomID, eventTy
 }
 
 func (i *localIntent) SendState(ctx context.Context, roomID id.RoomID, eventType event.Type, stateKey string, content *event.Content, ts time.Time) (*mautrix.RespSendEvent, error) {
+	if eventType == event.StateMember && stateKey == string(localUserMXID) && i.a.store.network == "telegram" {
+		if c, ok := content.Parsed.(*event.MemberEventContent); ok && (c.Membership == event.MembershipJoin || c.Membership == event.MembershipInvite) {
+			if key, ok := portalKeyFromRoom(roomID); ok && i.kind == intentGhost {
+				if err := i.a.recordRequestInviter(ctx, chatJID(key), string(i.ghost)); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	if eventType == event.StateMember && stateKey == string(localUserMXID) {
+		if member, ok := content.Parsed.(*event.MemberEventContent); ok && member.Membership == event.MembershipJoin && !ts.IsZero() {
+			if key, ok := portalKeyFromRoom(roomID); ok {
+				jid := chatJID(key)
+				changed, err := i.a.store.recordGroupJoin(ctx, jid, ts)
+				if err != nil {
+					return nil, err
+				}
+				if changed {
+					i.a.emitChat(ctx, jid)
+				}
+			}
+		}
+	}
 	i.a.handleState(ctx, roomID, eventType, content)
 	return &mautrix.RespSendEvent{EventID: randomEventID()}, nil
 }
@@ -672,8 +757,35 @@ func (i *localIntent) MarkUnread(ctx context.Context, roomID id.RoomID, unread b
 	return nil
 }
 
+// MarkTyping from a ghost is someone on the network typing in a chat (or stopping: timeout 0).
+// It is passed to Bartleby as a `typing` event and stored nowhere. Nothing here ever sends the
+// person's own typing to the network: the adapter never queues a Matrix typing event, so bridgev2
+// has nothing to forward. The double puppet's typing (the person on another device) is dropped.
 func (i *localIntent) MarkTyping(ctx context.Context, roomID id.RoomID, typingType bridgev2.TypingType, timeout time.Duration) error {
+	key, ok := portalKeyFromRoom(roomID)
+	if !ok || i.kind != intentGhost {
+		return nil
+	}
+	i.a.out.Emit(map[string]any{
+		"event":      "typing",
+		"chat":       chatJID(key),
+		"sender":     string(i.ghost),
+		"typing":     timeout > 0,
+		"timeout_ms": timeout.Milliseconds(),
+		"kind":       typingKind(typingType),
+	})
 	return nil
+}
+
+func typingKind(t bridgev2.TypingType) string {
+	switch t {
+	case bridgev2.TypingTypeUploadingMedia:
+		return "media"
+	case bridgev2.TypingTypeRecordingMedia:
+		return "recording"
+	default:
+		return "text"
+	}
 }
 
 func (i *localIntent) DownloadMedia(ctx context.Context, uri id.ContentURIString, file *event.EncryptedFileInfo) ([]byte, error) {

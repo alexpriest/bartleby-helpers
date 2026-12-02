@@ -1,8 +1,8 @@
 # Bartleby helpers
 
 The source of the helper programs that ship inside Bartleby.app (`Contents/Helpers/`), published
-automatically with each release. This copy matches **Bartleby 0.6.3 (build 138)**, app commit
-`632d2e85`.
+automatically with each release. This copy matches **Bartleby 0.8.0 (build 146)**, app commit
+`02f7fea8`.
 
 Each helper is a separate program. The Mac app starts it as a child process and talks to it only
 over stdin/stdout (NDJSON) and the SQLite files it writes. The app itself is not part of this

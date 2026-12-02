@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -181,5 +183,98 @@ func TestFilesGoAsWhatWhatsAppDrawsInline(t *testing.T) {
 		if kind != want {
 			t.Errorf("%s: %s, want %s", name, kind, want)
 		}
+	}
+}
+
+// Someone typing reaches Bartleby as a `typing` event; "paused" as typing=false; the person's own
+// typing from their phone is dropped.
+func TestChatPresenceIsPassedOnAsTyping(t *testing.T) {
+	s := openTestStore(t)
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Helper{messages: s, out: NewEmitter(f)}
+	chat, _ := types.ParseJID(dm)
+	h.handle(&events.ChatPresence{MessageSource: types.MessageSource{Chat: chat, Sender: chat}, State: types.ChatPresenceComposing})
+	h.handle(&events.ChatPresence{MessageSource: types.MessageSource{Chat: chat, Sender: chat, IsFromMe: true}, State: types.ChatPresenceComposing})
+	h.handle(&events.ChatPresence{MessageSource: types.MessageSource{Chat: chat, Sender: chat}, State: types.ChatPresencePaused})
+	raw, _ := os.ReadFile(f.Name())
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("want 2 typing events, got %d: %s", len(lines), raw)
+	}
+	var first, second map[string]any
+	_ = json.Unmarshal([]byte(lines[0]), &first)
+	_ = json.Unmarshal([]byte(lines[1]), &second)
+	if first["event"] != "typing" || first["chat"] != dm || first["typing"] != true || first["timeout_ms"].(float64) != 15000 {
+		t.Fatalf("composing: %v", first)
+	}
+	if second["typing"] != false {
+		t.Fatalf("paused: %v", second)
+	}
+}
+
+// Off is the default and a disconnected helper only remembers the ask; nothing is sent.
+func TestPresenceIsRememberedWhileDisconnected(t *testing.T) {
+	h, _ := testHelper(t)
+	if h.wantsOnline.Load() {
+		t.Fatal("online by default")
+	}
+	r := h.setPresence(context.Background(), "p1", true)
+	if r["ok"] != true || !h.wantsOnline.Load() {
+		t.Fatalf("presence: %v", r)
+	}
+	h.setPresence(context.Background(), "p2", false)
+	if h.wantsOnline.Load() {
+		t.Fatal("off was not remembered")
+	}
+}
+
+func TestLeaveGroupRequiresStoredGroupAndProviderSuccess(t *testing.T) {
+	h, s := testHelper(t)
+	ctx := context.Background()
+	group := "123456-789@g.us"
+	if err := s.SetChatName(ctx, group, "Fixture", true); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	leave := func(ctx context.Context, jid types.JID) error {
+		calls++
+		if jid.String() != group {
+			t.Fatal(jid)
+		}
+		if calls == 1 {
+			return os.ErrPermission
+		}
+		return nil
+	}
+	for _, chat := range []string{dm, "999@g.us", group, group} {
+		r := h.leaveGroup(ctx, "request", chat, leave)
+		if r["ok"] != (calls == 2) {
+			t.Fatal(chat, r)
+		}
+	}
+	if r := h.leaveGroup(ctx, "retry", group, leave); r["ok"] != true {
+		t.Fatal(r)
+	}
+	if calls != 2 {
+		t.Fatal(calls)
+	}
+	chats, err := s.Chats(ctx, 100)
+	if err != nil || len(chats) != 0 {
+		t.Fatal(chats, err)
+	}
+	changed, err := s.recordGroupJoin(ctx, group, time.Unix(1, 0))
+	if err != nil || changed {
+		t.Fatalf("stale join: %v, %v", changed, err)
+	}
+	changed, err = s.recordGroupJoin(ctx, group, time.Now().Add(time.Second))
+	if err != nil || !changed {
+		t.Fatalf("new join: %v, %v", changed, err)
+	}
+	chats, err = s.Chats(ctx, 100)
+	if err != nil || len(chats) != 1 || chats[0].JID != group {
+		t.Fatal(chats, err)
 	}
 }

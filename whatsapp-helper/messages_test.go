@@ -93,9 +93,9 @@ func TestSummarize(t *testing.T) {
 		{"empty", &waE2E.Message{}, "", "", false},
 		{"poll vote", &waE2E.Message{PollUpdateMessage: &waE2E.PollUpdateMessage{}}, "", "", false},
 		{"encrypted reaction", &waE2E.Message{EncReactionMessage: &waE2E.EncReactionMessage{}}, "", "", false},
-		{"pin", &waE2E.Message{PinInChatMessage: &waE2E.PinInChatMessage{}}, "", "", false},
+		{"pin", &waE2E.Message{PinInChatMessage: &waE2E.PinInChatMessage{}}, "pin", "", true},
 		{"event", &waE2E.Message{EventMessage: &waE2E.EventMessage{Name: proto.String("Dinner")}}, "event", "Dinner", true},
-		{"something new names its field", &waE2E.Message{StickerPackMessage: &waE2E.StickerPackMessage{}}, "unsupported:stickerPackMessage", "", true},
+		{"something new names its field", &waE2E.Message{StickerPackMessage: &waE2E.StickerPackMessage{}}, "sticker_pack", "", true},
 		{"HD copy of a photo already shown", hdChild(waE2E.MessageAssociation_HD_IMAGE_DUAL_UPLOAD, &waE2E.Message{ImageMessage: &waE2E.ImageMessage{}}), "", "", false},
 		{"HD copy of a video already shown", hdChild(waE2E.MessageAssociation_HD_VIDEO_DUAL_UPLOAD, &waE2E.Message{VideoMessage: &waE2E.VideoMessage{}}), "", "", false},
 		{"album photo", hdChild(waE2E.MessageAssociation_MEDIA_ALBUM, &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String("beach")}}), "image", "beach", true},
@@ -279,7 +279,7 @@ func TestReactionTargetMigratesASchemaTwoStore(t *testing.T) {
 	if err := s.db.QueryRow(`SELECT target_id FROM message WHERE id = 'old'`).Scan(&target); err != nil || target != "" {
 		t.Fatalf("legacy target = %q err=%v", target, err)
 	}
-	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version); err != nil || version != "6" {
+	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version); err != nil || version != SchemaVersion {
 		t.Fatalf("schema_version = %q err=%v", version, err)
 	}
 }

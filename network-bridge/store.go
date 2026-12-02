@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // MessageStore is the helper-owned copy of the person's history on one network.
@@ -14,7 +15,9 @@ import (
 // helper is its only writer, and Bartleby reads it read-only. The schema is a superset of
 // bartleby-wa's schema 4, so one Swift reader serves both (docs/network-bridge-spec.md).
 type MessageStore struct {
-	db *sql.DB
+	db             *sql.DB
+	network        string
+	refreshRequest func(context.Context, string) error
 	// historySince, when set, is the person's import cutoff in milliseconds (HistoryLimit):
 	// nothing older becomes a row.
 	historySince int64
@@ -24,9 +27,13 @@ type MessageStore struct {
 func (s *MessageStore) SetHistorySince(ms int64) { s.historySince = ms }
 
 // SchemaVersion is what meta.schema_version says. Bartleby refuses a store it does not know.
-const SchemaVersion = "bridge-1"
+const SchemaVersion = "bridge-2"
 
 const bridgeSchema = `
+CREATE TABLE IF NOT EXISTS left_group (
+	jid TEXT PRIMARY KEY,
+	left_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS chat (
 	jid             TEXT PRIMARY KEY,
 	name            TEXT NOT NULL DEFAULT '',
@@ -93,7 +100,11 @@ func OpenMessageStore(path, network string) (*MessageStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("message store meta: %w", err)
 	}
-	return &MessageStore{db: db}, nil
+	if err := migrateRequests(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &MessageStore{db: db, network: network}, nil
 }
 
 func (s *MessageStore) Close() error { return s.db.Close() }
@@ -161,7 +172,20 @@ func (s *MessageStore) Put(ctx context.Context, m Message) (bool, error) {
 	} else if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO chat (jid) VALUES (?)`, m.ChatJID); err != nil {
 		return false, err
 	}
-	return exists == 0, tx.Commit()
+	if m.FromMe {
+		if _, err := tx.ExecContext(ctx, `UPDATE chat SET message_request=0, request_accepted=1 WHERE jid=?`, m.ChatJID); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	if s.refreshRequest != nil {
+		if err := s.refreshRequest(ctx, m.ChatJID); err != nil {
+			return false, err
+		}
+	}
+	return exists == 0, nil
 }
 
 // Edit stores a message's new text and when it changed. It reports whether the row exists.
@@ -372,15 +396,16 @@ func (s *MessageStore) ReadState(ctx context.Context, chat string) (ReadState, e
 
 // Chat is one row of the chat list, newest first.
 type Chat struct {
-	JID           string `json:"jid"`
-	Name          string `json:"name"`
-	IsGroup       bool   `json:"is_group"`
-	LastMessageAt int64  `json:"last_message_at_ms"`
-	ReadThrough   int64  `json:"read_through_ms"`
-	MarkedUnread  bool   `json:"marked_unread"`
-	MutedUntil    int64  `json:"muted_until_ms"`
-	AvatarPath    string `json:"avatar_path,omitempty"`
-	OtherUser     string `json:"other_user,omitempty"`
+	JID            string `json:"jid"`
+	Name           string `json:"name"`
+	IsGroup        bool   `json:"is_group"`
+	LastMessageAt  int64  `json:"last_message_at_ms"`
+	ReadThrough    int64  `json:"read_through_ms"`
+	MarkedUnread   bool   `json:"marked_unread"`
+	MutedUntil     int64  `json:"muted_until_ms"`
+	AvatarPath     string `json:"avatar_path,omitempty"`
+	OtherUser      string `json:"other_user,omitempty"`
+	MessageRequest bool   `json:"message_request"`
 }
 
 // Chats lists chats newest first. A one-to-one chat with no name of its own falls back to the
@@ -388,8 +413,9 @@ type Chat struct {
 func (s *MessageStore) Chats(ctx context.Context, limit int) ([]Chat, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT chat.jid, COALESCE(NULLIF(chat.name, ''), contact.push_name, ''), chat.is_group, chat.last_message_at,
-			chat.read_through, chat.marked_unread, chat.muted_until, chat.avatar_path, chat.other_user
+			chat.read_through, chat.marked_unread, chat.muted_until, chat.avatar_path, chat.other_user, chat.message_request
 		FROM chat LEFT JOIN contact ON contact.jid = chat.other_user AND chat.other_user != ''
+		WHERE NOT EXISTS (SELECT 1 FROM left_group WHERE left_group.jid = chat.jid)
 		ORDER BY chat.last_message_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -400,7 +426,7 @@ func (s *MessageStore) Chats(ctx context.Context, limit int) ([]Chat, error) {
 		var c Chat
 		var group, unread int
 		if err := rows.Scan(&c.JID, &c.Name, &group, &c.LastMessageAt, &c.ReadThrough, &unread, &c.MutedUntil,
-			&c.AvatarPath, &c.OtherUser); err != nil {
+			&c.AvatarPath, &c.OtherUser, &c.MessageRequest); err != nil {
 			return nil, err
 		}
 		c.IsGroup, c.MarkedUnread = group != 0, unread != 0
@@ -448,4 +474,24 @@ func boolInt(b bool) int {
 // writes; immediate transactions keep two writers from deadlocking on an upgrade.
 func sqliteDSN(path string) string {
 	return "file:" + path + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate"
+}
+
+func (s *MessageStore) groupMembership(ctx context.Context, jid string) (group, left bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT is_group, EXISTS (SELECT 1 FROM left_group WHERE jid = chat.jid)
+		FROM chat WHERE jid = ?`, jid).Scan(&group, &left)
+	return
+}
+
+func (s *MessageStore) recordGroupLeave(ctx context.Context, jid string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO left_group(jid, left_at) VALUES (?, ?)`, jid, at.UnixMilli())
+	return err
+}
+
+func (s *MessageStore) recordGroupJoin(ctx context.Context, jid string, at time.Time) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM left_group WHERE jid = ? AND left_at < ?`, jid, at.UnixMilli())
+	if err != nil {
+		return false, err
+	}
+	changed, err := result.RowsAffected()
+	return changed != 0, err
 }

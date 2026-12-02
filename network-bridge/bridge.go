@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -92,6 +93,7 @@ func bridgeConfig(history HistoryLimit) *bridgeconfig.BridgeConfig {
 		CommandPrefix:                 commandPrefix,
 		PersonalFilteringSpaces:       false,
 		PrivateChatPortalMeta:         true,
+		BridgeMatrixLeave:             true,
 		BridgeNotices:                 false,
 		BridgeStatusNotices:           "none",
 		PortalEventBuffer:             64,
@@ -172,6 +174,11 @@ func Open(ctx context.Context, n *Network, dir string, secrets Secrets, history 
 		return nil, err
 	}
 	h.started = true
+	if err := h.adapter.syncRequestSnapshot(ctx); err != nil {
+		h.Close()
+		return nil, err
+	}
+
 	h.user, err = h.br.GetUserByMXID(ctx, localUserMXID)
 	if err != nil {
 		h.Close()
@@ -355,7 +362,7 @@ func (h *Helper) run(ctx context.Context, cmd Command) map[string]any {
 	case "login_cancel":
 		h.cancelLogin()
 		return result(cmd.ID, true)
-	case "send", "send_file", "react", "edit", "unsend", "mark_read", "mark_unread":
+	case "send", "send_file", "react", "edit", "unsend", "mark_read", "mark_unread", "accept", "report_spam", "leave_group":
 		if h.unavailable != "" {
 			return failure(cmd.ID, "login unavailable: "+h.unavailable)
 		}
@@ -368,6 +375,12 @@ func (h *Helper) run(ctx context.Context, cmd Command) map[string]any {
 			return failure(cmd.ID, err.Error())
 		}
 		switch cmd.Cmd {
+		case "accept":
+			return h.acceptRequest(ctx, login, portal, cmd)
+		case "report_spam":
+			return h.reportSpam(ctx, login, portal, cmd)
+		case "leave_group":
+			return h.leaveGroup(ctx, login, portal, cmd)
 		case "send":
 			return h.send(ctx, login, portal, cmd)
 		case "send_file":
@@ -645,26 +658,30 @@ func (h *Helper) queue(ctx context.Context, portal *bridgev2.Portal, evtType eve
 		Timestamp: time.Now().UnixMilli(),
 		Content:   event.Content{Parsed: content},
 	}
+	return h.queueEvent(ctx, evt), evt
+}
+
+func (h *Helper) queueEvent(ctx context.Context, evt *event.Event) statusResult {
 	ch := h.adapter.expect(evt.ID)
 	res := h.br.QueueMatrixEvent(ctx, evt)
 	if !res.Queued && !res.Success && res.Error != nil {
 		select {
 		case r := <-ch:
-			return r, evt
+			return r
 		default:
 			h.adapter.forget(evt.ID)
-			return statusResult{err: res.Error.Error()}, evt
+			return statusResult{err: res.Error.Error()}
 		}
 	}
 	select {
 	case r := <-ch:
-		return r, evt
+		return r
 	case <-time.After(SendTimeout):
 		h.adapter.forget(evt.ID)
-		return statusResult{err: "timed out waiting for the network"}, evt
+		return statusResult{err: "timed out waiting for the network"}
 	case <-ctx.Done():
 		h.adapter.forget(evt.ID)
-		return statusResult{err: ctx.Err().Error()}, evt
+		return statusResult{err: ctx.Err().Error()}
 	}
 }
 
@@ -1085,4 +1102,49 @@ func PassiveStatus(n *Network, dir string, secrets Secrets) (map[string]any, err
 		st["remote_name"] = remoteName
 	}
 	return st, nil
+}
+
+func telegramGroupPortal(id networkid.PortalID) bool {
+	kind, number, ok := strings.Cut(string(id), ":")
+	value, err := strconv.ParseInt(number, 10, 64)
+	return ok && (kind == "chat" || kind == "channel") && err == nil && value > 0 && strconv.FormatInt(value, 10) == number
+}
+
+func (h *Helper) leaveGroup(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal, cmd Command) map[string]any {
+	if _, ok := login.Client.(bridgev2.MembershipHandlingNetworkAPI); !ok {
+		return failure(cmd.ID, errUnsupported)
+	}
+	if login != h.login() || !login.Client.IsLoggedIn() {
+		return failure(cmd.ID, "account disconnected")
+	}
+	if (portal.RoomType != database.RoomTypeDefault && portal.RoomType != database.RoomTypeGroupDM) ||
+		(portal.Receiver != "" && portal.Receiver != login.ID) || chatJID(portal.PortalKey) != cmd.Chat ||
+		(h.network.Name == "telegram" && !telegramGroupPortal(portal.ID)) {
+		return failure(cmd.ID, "not a group on this account")
+	}
+	group, left, err := h.store.groupMembership(ctx, cmd.Chat)
+	if err != nil || !group {
+		return failure(cmd.ID, "not a stored group on this account")
+	}
+	r := result(cmd.ID, true)
+	r["chat"] = cmd.Chat
+	if left {
+		return r
+	}
+	ctx, cancel := context.WithTimeout(ctx, SendTimeout)
+	defer cancel()
+	self := localUserMXID.String()
+	res := h.queueEvent(ctx, &event.Event{
+		ID: randomEventID(), Sender: localUserMXID, RoomID: portal.MXID,
+		Type: event.StateMember, StateKey: &self, Timestamp: time.Now().UnixMilli(),
+		Content:  event.Content{Parsed: &event.MemberEventContent{Membership: event.MembershipLeave}},
+		Unsigned: event.Unsigned{PrevContent: &event.Content{Parsed: &event.MemberEventContent{Membership: event.MembershipJoin}}},
+	})
+	if !res.ok {
+		return failure(cmd.ID, firstNonEmpty(res.err, "leaving group failed"))
+	}
+	if err = h.store.recordGroupLeave(context.WithoutCancel(ctx), cmd.Chat, time.Now()); err != nil {
+		return failure(cmd.ID, "Left group, but couldn't save the membership change: "+err.Error())
+	}
+	return r
 }

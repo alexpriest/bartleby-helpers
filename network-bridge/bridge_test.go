@@ -626,6 +626,37 @@ func TestReadReceiptFromOwnDeviceMarksRead(t *testing.T) {
 	h.waitFor(before, isEvent("receipt", "chat", "dm-alice"))
 }
 
+// Someone typing reaches Bartleby as a `typing` event, and stopping as typing=false. The person's
+// own typing on another device is not passed on.
+func TestRemoteTypingIsPassedOn(t *testing.T) {
+	h := serve(t, t.TempDir(), nil)
+	h.loginPhone()
+	h.remote(remoteText("dm-alice", alice, "m1", "hi", 1_700_000_000_000))
+	h.waitFor(0, isMessage("m1"))
+	before := h.count()
+	h.remote(&simplevent.Typing{
+		EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventTyping, PortalKey: networkid.PortalKey{ID: "dm-alice"}, Sender: alice},
+		Timeout:   6 * time.Second,
+	})
+	ev, _ := h.waitFor(before, isEvent("typing", "chat", "dm-alice"))
+	if ev["typing"] != true || ev["timeout_ms"].(float64) != 6000 || ev["kind"] != "text" || ev["sender"] == "" {
+		t.Fatalf("typing: %v", ev)
+	}
+	before = h.count()
+	h.remote(&simplevent.Typing{
+		EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventTyping, PortalKey: networkid.PortalKey{ID: "dm-alice"}, Sender: self},
+		Timeout:   6 * time.Second,
+	})
+	h.remote(&simplevent.Typing{
+		EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventTyping, PortalKey: networkid.PortalKey{ID: "dm-alice"}, Sender: alice},
+		Timeout:   0,
+	})
+	ev, idx := h.waitFor(before, isEvent("typing", "chat", "dm-alice"))
+	if ev["typing"] != false {
+		t.Fatalf("the person's own typing was passed on, or stop was lost: %v (at %d)", ev, idx)
+	}
+}
+
 // mark_read goes to the connector's own read-receipt handler, reaching back to the start of what
 // the bridge holds the first time and from the last mark after that; the chat then reads as read.
 func TestMarkReadUsesTheConnectorsReadReceipt(t *testing.T) {
@@ -893,6 +924,45 @@ func TestEachNetworkOffersOneSignIn(t *testing.T) {
 		offered := n.offeredFlows(n.New().GetLoginFlows())
 		if len(offered) != 1 || len(n.LoginFlows) != 1 || offered[0].ID != n.LoginFlows[0] {
 			t.Errorf("%s offers %v, want exactly %v", name, offered, n.LoginFlows)
+		}
+	}
+}
+
+func TestLeaveGroupUsesOwnMembership(t *testing.T) {
+	h := serve(t, t.TempDir(), nil)
+	h.loginPhone()
+	for _, chat := range []string{"dm-alice", "book-club", "refused-group"} {
+		h.remote(remoteText(networkid.PortalID(chat), alice, "msg-"+chat, "fixture", 1_700_000_000_000))
+		h.waitFor(0, isMessage("msg-"+chat))
+	}
+	if r := h.command(map[string]any{"cmd": "leave_group", "chat": "dm-alice"}); r["ok"] != false {
+		t.Fatal(r)
+	}
+	if r := h.command(map[string]any{"cmd": "leave_group", "chat": "refused-group"}); r["ok"] != false || r["error"] != "provider refused leave" {
+		t.Fatal(r)
+	}
+	var failedMarkers int
+	if err := h.store().QueryRow("SELECT count(*) FROM left_group").Scan(&failedMarkers); err != nil || failedMarkers != 0 {
+		t.Fatalf("failed leave modified local membership: %d %v", failedMarkers, err)
+	}
+	if r := h.command(map[string]any{"cmd": "leave_group", "chat": "book-club"}); r["ok"] != true || r["chat"] != "book-club" {
+		t.Fatal(r)
+	}
+	var count int
+	if err := h.store().QueryRow("SELECT count(*) FROM left_group WHERE jid = 'book-club'").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("membership marker %d: %v", count, err)
+	}
+}
+
+func TestTelegramLeaveRejectsTopicsAndDirectMessages(t *testing.T) {
+	for _, id := range []networkid.PortalID{"chat:13", "channel:42"} {
+		if !telegramGroupPortal(id) {
+			t.Fatal(id)
+		}
+	}
+	for _, id := range []networkid.PortalID{"user:13", "channel:1:5", "channel:1:-1", "chat:-2", "chat:1/99", "channel:", "channel:0"} {
+		if telegramGroupPortal(id) {
+			t.Fatal(id)
 		}
 	}
 }

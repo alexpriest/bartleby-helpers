@@ -14,7 +14,7 @@ The contract is `docs/network-bridge-spec.md`. Read it before you change anythin
 | `main.go` | Flags, verbs, the directory lock, `--config` secrets, the NDJSON emitter. |
 | `bridge.go` | The bridge: config, login flows, `serve` commands, the two-database rule, logout. |
 | `adapter.go` | The local `MatrixConnector` / `MatrixAPI`: rows, events, media, the double puppet. |
-| `store.go` | `messages.sqlite` (schema `bridge-2`). |
+| `store.go` | `messages.sqlite` (schema `bridge-3`: `message.html` keeps the connector's formatting). |
 | `networks.go` | The network registry, connector config, and `privateNetwork` (forces `ImplicitReadReceipts` off). |
 | `net_*.go` | One network per file, each behind its build tag. |
 | `fake_test.go`, `bridge_test.go` | An in-memory fake connector and the end-to-end tests. |
@@ -119,7 +119,7 @@ over stdin/stdout and files, and never links it.
 
 ## Message requests
 
-The chat schema is `bridge-2`. `chat.message_request` is an integer boolean exposed as
+The chat schema is `bridge-2` or later. `chat.message_request` is an integer boolean exposed as
 `message_request` in chat events and chat-list output. Existing stores gain the column with
 `ALTER TABLE`; messages and chat state remain intact. `request_accepted` records an explicit
 local acceptance so future messages, state updates, and restarts cannot undo that decision.

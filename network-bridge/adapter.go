@@ -301,6 +301,18 @@ func (a *Adapter) messageRow(ctx context.Context, key networkid.PortalKey, evtTy
 	return m
 }
 
+// formattedBody is the connector's HTML for a text, notice or caption whose plain body is what
+// m.Text holds, so the two always describe the same words. Anything else stores none.
+func formattedBody(m *Message, c *event.MessageEventContent, caption string) string {
+	if c.Format != event.FormatHTML || c.FormattedBody == "" || c.MsgType == event.MsgEmote {
+		return ""
+	}
+	if m.Text == "" || (m.Text != c.Body && m.Text != caption) {
+		return ""
+	}
+	return c.FormattedBody
+}
+
 func (a *Adapter) summarizeInto(m *Message, evtType event.Type, c *event.MessageEventContent) {
 	if c.BeeperViewLimited != nil {
 		m.Kind, m.Text = "view_once", ""
@@ -351,6 +363,7 @@ func (a *Adapter) summarizeInto(m *Message, evtType event.Type, c *event.Message
 	default:
 		m.Kind, m.Text = "unsupported:"+strings.TrimPrefix(string(c.MsgType), "m."), c.Body
 	}
+	m.HTML = formattedBody(m, c, caption)
 	if !media {
 		return
 	}
@@ -439,7 +452,7 @@ func (a *Adapter) handleSend(ctx context.Context, in *localIntent, roomID id.Roo
 		if at <= 0 {
 			at = time.Now().UnixMilli()
 		}
-		if found, err := a.store.Edit(ctx, chat, row, probe.Text, at); err != nil {
+		if found, err := a.store.Edit(ctx, chat, row, probe.Text, probe.HTML, at); err != nil {
 			return "", err
 		} else if found {
 			a.out.Emit(map[string]any{"event": "edit", "chat": chat, "id": row})

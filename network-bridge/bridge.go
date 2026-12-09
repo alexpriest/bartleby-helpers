@@ -1003,7 +1003,7 @@ func (h *Helper) edit(ctx context.Context, login *bridgev2.UserLogin, portal *br
 		return failure(cmd.ID, firstNonEmpty(res.err, "edit failed"))
 	}
 	row := h.adapter.rowForPart(ctx, portal.PortalKey, target.ID, target.PartID)
-	if _, err := h.store.Edit(ctx, chatJID(portal.PortalKey), row, cmd.Text, evt.Timestamp); err != nil {
+	if _, err := h.store.Edit(ctx, chatJID(portal.PortalKey), row, cmd.Text, "", evt.Timestamp); err != nil {
 		h.out.Error(cmd.ID, "edited, but not stored: "+err.Error())
 	}
 	r := result(cmd.ID, true)

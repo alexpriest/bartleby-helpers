@@ -108,7 +108,7 @@ func TestRequestMigration(t *testing.T) {
 		if err = s.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version); err != nil {
 			t.Fatal(err)
 		}
-		if version != "bridge-2" {
+		if version != SchemaVersion {
 			t.Fatalf("schema=%s", version)
 		}
 		if err = s.db.QueryRow(`SELECT name FROM chat WHERE jid='legacy'`).Scan(&name); err != nil || name != "Kept" {

@@ -170,6 +170,8 @@ type Helper struct {
 	device    *store.Device
 	client    *whatsmeow.Client
 	messages  *MessageStore
+	// secrets opens secret-encrypted edits, reactions and comments; nil uses client.
+	secrets secretOpener
 
 	ready     chan struct{}
 	readyOnce sync.Once
@@ -582,7 +584,7 @@ func (h *Helper) handle(raw any) {
 			timeout = 15000
 		}
 		h.out.Emit(map[string]any{
-			"event": "typing", "chat": evt.Chat.ToNonAD().String(), "sender": evt.Sender.ToNonAD().String(),
+			"event": "typing", "chat": h.messages.ChatFor(ctx, evt.Chat.ToNonAD().String()), "sender": evt.Sender.ToNonAD().String(),
 			"typing": typing, "timeout_ms": timeout, "kind": kind,
 		})
 	case *events.HistorySync:
@@ -618,7 +620,7 @@ func (h *Helper) handle(raw any) {
 	case *events.MediaRetry:
 		h.mediaRetried(ctx, evt)
 	case *events.MarkChatAsRead:
-		chat := evt.JID.ToNonAD().String()
+		chat := h.messages.ChatFor(ctx, evt.JID.ToNonAD().String())
 		if evt.Action.GetRead() {
 			through := evt.Action.GetMessageRange().GetLastMessageTimestamp() * 1000
 			if through == 0 {
@@ -632,7 +634,7 @@ func (h *Helper) handle(raw any) {
 		// A read receipt from the person's own account means they read these messages on
 		// another of their devices.
 		if evt.IsFromMe && (evt.Type == types.ReceiptTypeRead || evt.Type == types.ReceiptTypeReadSelf) {
-			chat := evt.Chat.ToNonAD().String()
+			chat := h.messages.ChatFor(ctx, evt.Chat.ToNonAD().String())
 			through := int64(0)
 			for _, id := range evt.MessageIDs {
 				if t, ok := h.messages.MessageTime(ctx, chat, id); ok && t > through {
@@ -755,13 +757,17 @@ func (h *Helper) copyContactNames(ctx context.Context) {
 func (h *Helper) record(ctx context.Context, evt *events.Message) (m Message, changed, isNew bool) {
 	content, id := evt.Message, evt.Info.ID
 	h.rememberLID(ctx, evt.Info.Sender, evt.Info.SenderAlt)
-	chat := evt.Info.Chat.ToNonAD().String()
+	chat := h.messages.ChatFor(ctx, evt.Info.Chat.ToNonAD().String())
 	if h.device != nil && h.device.Contacts != nil && !evt.Info.IsGroup && !evt.Info.IsFromMe {
 		if c, err := h.device.Contacts.GetContact(ctx, evt.Info.Chat.ToNonAD()); err == nil {
 			_ = h.messages.SetAddressBookName(ctx, chat, hasAddressBookName(c.FullName, c.FirstName))
 		}
 	}
 	at := millis(evt.Info.Timestamp)
+	content, ok := h.openSecret(ctx, evt)
+	if !ok {
+		return Message{}, false, false
+	}
 	if p := content.GetProtocolMessage(); p != nil {
 		switch p.GetType() {
 		case waE2E.ProtocolMessage_MESSAGE_EDIT:
@@ -868,7 +874,7 @@ func (h *Helper) recordHistory(ctx context.Context, evt *events.HistorySync) {
 			continue
 		}
 		conversations++
-		_ = h.messages.SetChatName(ctx, chat.String(), conv.GetName(), chat.Server == types.GroupServer)
+		_ = h.messages.SetChatName(ctx, h.messages.ChatFor(ctx, chat.ToNonAD().String()), conv.GetName(), chat.Server == types.GroupServer)
 		for _, hm := range conv.GetMessages() {
 			parsed, err := h.client.ParseWebMessage(chat, hm.GetMessage())
 			if err != nil {
@@ -883,7 +889,7 @@ func (h *Helper) recordHistory(ctx context.Context, evt *events.HistorySync) {
 		}
 		// The phone says how many messages the person hasn't read. Zero means the chat is read
 		// through its newest message; "Mark as unread" keeps it unread regardless.
-		jid := chat.ToNonAD().String()
+		jid := h.messages.ChatFor(ctx, chat.ToNonAD().String())
 		if evt.Data.GetSyncType() == waHistorySync.HistorySync_ON_DEMAND {
 			// A backfill's answer is old messages, not the chat's state now: it carries no
 			// unread count, and reading one as zero would mark the chat read.

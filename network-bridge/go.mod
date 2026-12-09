@@ -2,6 +2,12 @@ module github.com/alexpriest/bartleby/tools/network-bridge
 
 go 1.26.0
 
+// Bartleby: ship the patched X connector alongside the helper source.
+replace go.mau.fi/mautrix-twitter => ./third_party/mautrix-twitter
+
+// Bartleby: e2ee registration without the retired ICDC fetch (upstream 0896a5760a).
+replace go.mau.fi/mautrix-meta => ./third_party/mautrix-meta
+
 replace github.com/imroc/req/v3 => github.com/beeper/req/v3 v3.0.0-20260925135712-b49593750e56
 
 require (

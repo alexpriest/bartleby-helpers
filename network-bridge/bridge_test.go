@@ -820,7 +820,7 @@ func TestStorePutKeepsEditsAndDeletes(t *testing.T) {
 	if isNew, err := s.Put(ctx, base); err != nil || !isNew {
 		t.Fatalf("put: %v %v", isNew, err)
 	}
-	if _, err := s.Edit(ctx, "c", "1", "edited", 20); err != nil {
+	if _, err := s.Edit(ctx, "c", "1", "edited", "", 20); err != nil {
 		t.Fatal(err)
 	}
 	if isNew, _ := s.Put(ctx, base); isNew {

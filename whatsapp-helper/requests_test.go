@@ -45,12 +45,15 @@ func TestWARequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	waRequestFlag(t, s, dm, false)
-	waRequestFlag(t, s, "5@lid", false)
+	// The pairing folded the privacy-ID chat into its phone-number twin (lidchats_test.go).
+	var lidChats int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM chat WHERE jid = '5@lid'`).Scan(&lidChats); err != nil || lidChats != 0 {
+		t.Fatalf("5@lid chats = %d, %v", lidChats, err)
+	}
 	s.SetAddressBookName(ctx, dm, false)
 	waRequestFlag(t, s, dm, true)
 	s.Put(ctx, Message{ChatJID: dm, ID: "out", Timestamp: 2, Kind: "text", FromMe: true}, false)
 	waRequestFlag(t, s, dm, false)
-	waRequestFlag(t, s, "5@lid", false)
 }
 func TestWARequestCommands(t *testing.T) {
 	h, s := testHelper(t)

@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS message (
 	PRIMARY KEY (chat_jid, id)
 );
 CREATE INDEX IF NOT EXISTS message_chat_time ON message (chat_jid, timestamp);
+CREATE INDEX IF NOT EXISTS message_chat_from_me_time ON message (chat_jid, from_me, timestamp);
 CREATE TABLE IF NOT EXISTS contact (
 	jid       TEXT PRIMARY KEY,
 	push_name TEXT NOT NULL DEFAULT ''
@@ -102,6 +103,10 @@ func OpenMessageStore(path string) (*MessageStore, error) {
 		return nil, err
 	}
 	store := &MessageStore{db: db}
+	if err := store.mergeSplitChats(context.Background()); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("merge split chats: %w", err)
+	}
 	if err := store.refreshRequests(context.Background()); err != nil {
 		db.Close()
 		return nil, err
@@ -600,6 +605,80 @@ func (s *MessageStore) SetPushName(ctx context.Context, jid, name string) error 
 	return err
 }
 
+// ChatFor names the chat a one-to-one message belongs in. WhatsApp addresses a person by
+// phone number at one moment and by privacy ID ("…@lid") at another, and storing each message
+// under the JID it came with split one person into two chats (Miranda, 2026-12-08: Alex's send
+// under her number, her reply under her privacy ID). Once lid_map pairs the two, a message joins
+// whichever of the pair already has a chat, the phone number when both do. A chat that exists
+// under one JID only keeps it, so Bartleby's state for that chat (keyed by JID) survives.
+func (s *MessageStore) ChatFor(ctx context.Context, chat string) string {
+	var twin string
+	switch {
+	case strings.HasSuffix(chat, "@lid"):
+		err := s.db.QueryRowContext(ctx,
+			`SELECT m.pn FROM lid_map m JOIN chat c ON c.jid = m.pn WHERE m.lid = ?`, chat).Scan(&twin)
+		if err == nil && twin != "" {
+			return twin
+		}
+	case strings.HasSuffix(chat, "@s.whatsapp.net"):
+		err := s.db.QueryRowContext(ctx, `
+			SELECT m.lid FROM lid_map m JOIN chat c ON c.jid = m.lid
+			WHERE m.pn = ? AND NOT EXISTS (SELECT 1 FROM chat WHERE jid = ?)`, chat, chat).Scan(&twin)
+		if err == nil && twin != "" {
+			return twin
+		}
+	}
+	return chat
+}
+
+// mergeSplitChats folds every privacy-ID chat whose phone-number twin also has a chat into
+// the twin: its messages (a duplicate ID keeps the twin's row), the newest activity, the
+// furthest read point and an unread mark. Idempotent; runs at open and whenever a new pairing
+// arrives.
+func (s *MessageStore) mergeSplitChats(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `
+		SELECT m.lid, m.pn FROM lid_map m
+		JOIN chat l ON l.jid = m.lid JOIN chat p ON p.jid = m.pn`)
+	if err != nil {
+		return err
+	}
+	var pairs [][2]string
+	for rows.Next() {
+		var lid, pn string
+		if err := rows.Scan(&lid, &pn); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		pairs = append(pairs, [2]string{lid, pn})
+	}
+	_ = rows.Close()
+	for _, pair := range pairs {
+		lid, pn := pair[0], pair[1]
+		for _, statement := range []string{
+			`UPDATE OR IGNORE message SET chat_jid = ?2 WHERE chat_jid = ?1`,
+			`DELETE FROM message WHERE chat_jid = ?1`,
+			`UPDATE chat SET
+				last_message_at = MAX(last_message_at, (SELECT last_message_at FROM chat WHERE jid = ?1)),
+				read_through = MAX(read_through, (SELECT read_through FROM chat WHERE jid = ?1)),
+				marked_unread = MAX(marked_unread, (SELECT marked_unread FROM chat WHERE jid = ?1)),
+				request_accepted = MAX(request_accepted, (SELECT request_accepted FROM chat WHERE jid = ?1)),
+				name = CASE WHEN name = '' THEN (SELECT name FROM chat WHERE jid = ?1) ELSE name END
+			 WHERE jid = ?2`,
+			`DELETE FROM chat WHERE jid = ?1`,
+		} {
+			if _, err := tx.ExecContext(ctx, statement, lid, pn); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
 // PutLID records that a privacy ID stands for a phone-number JID. Both must be bare user JIDs:
 // a LID on "lid", a phone number on "s.whatsapp.net". Anything else is ignored.
 func (s *MessageStore) PutLID(ctx context.Context, lid, pn string) error {
@@ -610,6 +689,9 @@ func (s *MessageStore) PutLID(ctx context.Context, lid, pn string) error {
 		INSERT INTO lid_map (lid, pn) VALUES (?, ?)
 		ON CONFLICT (lid) DO UPDATE SET pn = excluded.pn`, lid, pn)
 	if err != nil {
+		return err
+	}
+	if err := s.mergeSplitChats(ctx); err != nil {
 		return err
 	}
 	return s.refreshRequests(ctx, lid)
@@ -766,6 +848,13 @@ var hiddenFields = map[string]bool{
 	"commentMessage": true, "associatedChildMessage": true, "statusMentionMessage": true,
 	"stickerSyncRmrMessage": true, "limitSharingMessage": true, "acp2SettingMessage": true,
 	"botPlatformRegistrationSuccessMessage": true, "botGroupParticipantMessage": true,
+	// Secret-encrypted edits, reactions and comments. `openSecret` replaces each with what it
+	// carries before Summarize runs; reaching here means it couldn't be opened, and ciphertext is
+	// never a message (it showed as an "Encrypted update" bubble until 2026-12-02).
+	"secretEncryptedMessage": true, "encCommentMessage": true,
+	// An RSVP to an event. WhatsApp counts it on the event's card; it is never a message in the
+	// chat, and its content is encrypted to the event's secret besides.
+	"encEventResponseMessage": true,
 }
 
 // firstContentField names the first populated field of the message other than its context info.

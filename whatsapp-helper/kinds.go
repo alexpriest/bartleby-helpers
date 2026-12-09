@@ -11,15 +11,14 @@ import (
 )
 
 // Explicit classifications for the pinned WhatsApp schema. Unknown future fields retain
-// unsupported:<field>; encrypted updates never pretend their ciphertext is readable text.
+// unsupported:<field>. Secret-encrypted envelopes are never classified here: `openSecret` opens
+// them before anything is summarized, and one it can't open is dropped (hiddenFields).
 var summaryKinds = map[string]string{
 	"templateMessage": "text", "highlyStructuredMessage": "text",
 	"interactiveMessage": "text", "buttonsMessage": "text", "listMessage": "text",
 	"interactiveResponseMessage": "text", "buttonsResponseMessage": "text",
 	"listResponseMessage": "text", "templateButtonReplyMessage": "text",
 	"pinInChatMessage": "pin", "keepInChatMessage": "keep",
-	"encEventResponseMessage": "event_response",
-	"secretEncryptedMessage":  "encrypted_update", "encCommentMessage": "encrypted_update",
 	"call": "call", "bcallMessage": "call", "callLogMesssage": "call",
 	"scheduledCallCreationMessage": "scheduled_call", "scheduledCallEditMessage": "scheduled_call",
 	"newsletterAdminInviteMessage": "channel_invite", "newsletterFollowerInviteMessageV2": "channel_invite",

@@ -28,8 +28,6 @@ func TestNamedKinds(t *testing.T) {
 		{"stickerPackMessage", `{}`, "sticker_pack", ""},
 		{"pinInChatMessage", `{}`, "pin", ""},
 		{"keepInChatMessage", `{}`, "keep", ""},
-		{"encEventResponseMessage", `{}`, "event_response", ""},
-		{"secretEncryptedMessage", `{}`, "encrypted_update", ""},
 		{"callLogMesssage", `{"isVideo":true,"callOutcome":"MISSED"}`, "call", "Missed video call"},
 		{"call", `{}`, "call", "Call"},
 		{"newsletterAdminInviteMessage", `{}`, "channel_invite", ""},
@@ -68,7 +66,6 @@ func TestNamedKinds(t *testing.T) {
 		{"newsletterAdminProfileStatusMessage", `{}`, "status", ""},
 		{"bcallMessage", `{}`, "call", "Call"},
 		{"newsletterFollowerInviteMessageV2", `{}`, "channel_invite", ""},
-		{"encCommentMessage", `{}`, "encrypted_update", ""},
 		{"paymentReminderMessage", `{}`, "payment_request", ""},
 		{"splitPaymentMessage", `{}`, "payment_request", ""},
 		{"splitPaymentUpdateMessage", `{}`, "payment", ""},
@@ -82,6 +79,10 @@ func TestNamedKinds(t *testing.T) {
 		{"pollCreationMessageV6", `{"name":"Dinner?"}`, "poll", "Dinner?"},
 
 		{"albumMessage", `{}`, "", ""},
+		{"secretEncryptedMessage", `{}`, "", ""},
+		{"encCommentMessage", `{}`, "", ""},
+		{"encReactionMessage", `{}`, "", ""},
+		{"encEventResponseMessage", `{}`, "", ""},
 		{"editedMessage", `{"message":{"conversation":"edit"}}`, "", ""},
 	}
 	for _, c := range cases {

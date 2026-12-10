@@ -745,7 +745,7 @@ func (h *Helper) sendFile(ctx context.Context, login *bridgev2.UserLogin, portal
 	path, _ := h.adapter.mediaPath(uri)
 	row := Message{Kind: kind, Text: cmd.Caption, MediaPath: path, MediaMime: mimeType, MediaState: "done"}
 	if kind == "document" {
-		row.Text = name
+		row.Text, row.Caption = name, cmd.Caption
 	}
 	return h.sendContent(ctx, login, portal, cmd, content, row)
 }

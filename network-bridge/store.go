@@ -27,7 +27,7 @@ type MessageStore struct {
 func (s *MessageStore) SetHistorySince(ms int64) { s.historySince = ms }
 
 // SchemaVersion is what meta.schema_version says. Bartleby refuses a store it does not know.
-const SchemaVersion = "bridge-3"
+const SchemaVersion = "bridge-4"
 
 const bridgeSchema = `
 CREATE TABLE IF NOT EXISTS left_group (
@@ -101,9 +101,11 @@ func OpenMessageStore(path, network string) (*MessageStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("message store meta: %w", err)
 	}
-	if err := migrateHTML(db); err != nil {
-		db.Close()
-		return nil, err
+	for _, column := range []string{"html", "caption"} {
+		if err := addMessageColumn(db, column); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 	if err := migrateRequests(db); err != nil {
 		db.Close()
@@ -135,6 +137,9 @@ type Message struct {
 	// beside the plain Text. Empty when the message had none. Bartleby draws it through a strict
 	// allowlist; the plain Text stays what previews, search and replies read.
 	HTML string `json:"html,omitempty"`
+	// Caption is what was written with a document, whose Text is its file name. Every other
+	// kind's caption is its Text.
+	Caption string `json:"caption,omitempty"`
 }
 
 // Put inserts or replaces a message and moves its chat's last_message_at forward, never back.
@@ -156,19 +161,20 @@ func (s *MessageStore) Put(ctx context.Context, m Message) (bool, error) {
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO message (chat_jid, id, sender_jid, from_me, timestamp, kind, text, push_name, target_id,
-			media_state, media_path, media_mime, edited_at, deleted, reply_to, html)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			media_state, media_path, media_mime, edited_at, deleted, reply_to, html, caption)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (chat_jid, id) DO UPDATE SET
 			kind = excluded.kind,
 			text = CASE WHEN message.deleted != 0 OR message.edited_at > 0 THEN message.text ELSE excluded.text END,
 			html = CASE WHEN message.deleted != 0 OR message.edited_at > 0 THEN message.html ELSE excluded.html END,
+			caption = CASE WHEN message.deleted != 0 OR message.edited_at > 0 THEN message.caption ELSE excluded.caption END,
 			target_id = excluded.target_id, reply_to = excluded.reply_to,
 			media_state = CASE WHEN excluded.media_state = '' THEN message.media_state ELSE excluded.media_state END,
 			media_path = CASE WHEN excluded.media_path = '' THEN message.media_path ELSE excluded.media_path END,
 			media_mime = CASE WHEN excluded.media_mime = '' THEN message.media_mime ELSE excluded.media_mime END,
 			push_name = CASE WHEN excluded.push_name = '' THEN message.push_name ELSE excluded.push_name END`,
 		m.ChatJID, m.ID, m.SenderJID, boolInt(m.FromMe), m.Timestamp, m.Kind, m.Text, m.PushName, m.TargetID,
-		m.MediaState, m.MediaPath, m.MediaMime, m.EditedAt, boolInt(m.Deleted), m.ReplyTo, m.HTML,
+		m.MediaState, m.MediaPath, m.MediaMime, m.EditedAt, boolInt(m.Deleted), m.ReplyTo, m.HTML, m.Caption,
 	); err != nil {
 		return false, err
 	}
@@ -198,12 +204,14 @@ func (s *MessageStore) Put(ctx context.Context, m Message) (bool, error) {
 	return exists == 0, nil
 }
 
-// Edit stores a message's new text, its formatting, and when it changed. It reports whether the
-// row exists.
+// Edit stores a message's new words, their formatting, and when they changed. A document's words
+// are its caption; its text stays the file name. It reports whether the row exists.
 func (s *MessageStore) Edit(ctx context.Context, chat, id, text, html string, at int64) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `
-		UPDATE message SET text = ?, html = ?, edited_at = MAX(edited_at, ?) WHERE chat_jid = ? AND id = ? AND deleted = 0`,
-		text, html, at, chat, id)
+		UPDATE message SET text = CASE WHEN kind = 'document' THEN text ELSE ? END,
+			caption = CASE WHEN kind = 'document' THEN ? ELSE caption END,
+			html = ?, edited_at = MAX(edited_at, ?) WHERE chat_jid = ? AND id = ? AND deleted = 0`,
+		text, text, html, at, chat, id)
 	if err != nil {
 		return false, err
 	}
@@ -215,7 +223,7 @@ func (s *MessageStore) Edit(ctx context.Context, chat, id, text, html string, at
 // message was here; its text and media are blanked. It reports whether the row exists.
 func (s *MessageStore) Delete(ctx context.Context, chat, id string) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `
-		UPDATE message SET deleted = 1, text = '', html = '', media_path = '', media_state = '' WHERE chat_jid = ? AND id = ?`,
+		UPDATE message SET deleted = 1, text = '', html = '', caption = '', media_path = '', media_state = '' WHERE chat_jid = ? AND id = ?`,
 		chat, id)
 	if err != nil {
 		return false, err
@@ -454,7 +462,7 @@ func (s *MessageStore) Messages(ctx context.Context, chat string, limit int) ([]
 func (s *MessageStore) query(ctx context.Context, where string, args ...any) ([]Message, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT chat_jid, id, sender_jid, from_me, timestamp, kind, text, push_name, target_id,
-			media_state, media_path, media_mime, edited_at, deleted, reply_to, html FROM message `+where, args...)
+			media_state, media_path, media_mime, edited_at, deleted, reply_to, html, caption FROM message `+where, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -464,7 +472,7 @@ func (s *MessageStore) query(ctx context.Context, where string, args ...any) ([]
 		var m Message
 		var fromMe, deleted int
 		if err := rows.Scan(&m.ChatJID, &m.ID, &m.SenderJID, &fromMe, &m.Timestamp, &m.Kind, &m.Text, &m.PushName,
-			&m.TargetID, &m.MediaState, &m.MediaPath, &m.MediaMime, &m.EditedAt, &deleted, &m.ReplyTo, &m.HTML); err != nil {
+			&m.TargetID, &m.MediaState, &m.MediaPath, &m.MediaMime, &m.EditedAt, &deleted, &m.ReplyTo, &m.HTML, &m.Caption); err != nil {
 			return nil, err
 		}
 		m.FromMe, m.Deleted = fromMe != 0, deleted != 0
@@ -507,16 +515,16 @@ func (s *MessageStore) recordGroupJoin(ctx context.Context, jid string, at time.
 	return changed != 0, err
 }
 
-// migrateHTML adds message.html to a bridge-2 store, forward only: rows already stored keep an
-// empty html and draw as their plain text, as they always have.
-func migrateHTML(db *sql.DB) error {
+// addMessageColumn adds a text column an older store lacks (bridge-3: html, bridge-4: caption),
+// forward only: rows already stored keep it empty and draw as they always have.
+func addMessageColumn(db *sql.DB, name string) error {
 	var n int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('message') WHERE name = 'html'`).Scan(&n); err != nil {
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('message') WHERE name = ?`, name).Scan(&n); err != nil {
 		return err
 	}
 	if n > 0 {
 		return nil
 	}
-	_, err := db.Exec(`ALTER TABLE message ADD COLUMN html TEXT NOT NULL DEFAULT ''`)
+	_, err := db.Exec(`ALTER TABLE message ADD COLUMN ` + name + ` TEXT NOT NULL DEFAULT ''`)
 	return err
 }

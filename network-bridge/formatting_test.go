@@ -82,6 +82,48 @@ func TestConnectorFormattingIsStoredBesideThePlainBody(t *testing.T) {
 	}
 }
 
+// ANT-1223: a document keeps its file name and what was written with it. Red check: without the
+// caption column the words are nowhere in the store, and an edit replaces the file name.
+func TestADocumentKeepsItsNameAndItsCaption(t *testing.T) {
+	a := &Adapter{}
+	var row, bare Message
+	a.summarizeInto(&row, event.EventMessage, &event.MessageEventContent{
+		MsgType: event.MsgFile, FileName: "Invitation.pdf", Body: "see you there",
+		Format: event.FormatHTML, FormattedBody: "see <strong>you</strong> there",
+	})
+	if row.Text != "Invitation.pdf" || row.Caption != "see you there" || row.HTML != "see <strong>you</strong> there" {
+		t.Fatalf("captioned document: %+v", row)
+	}
+	// LinkedIn puts the name in the body and sets no file name.
+	a.summarizeInto(&bare, event.EventMessage, &event.MessageEventContent{MsgType: event.MsgFile, Body: "Invitation.pdf"})
+	if bare.Text != "Invitation.pdf" || bare.Caption != "" {
+		t.Fatalf("bare document: %+v", bare)
+	}
+
+	ctx := context.Background()
+	s, err := OpenMessageStore(filepath.Join(t.TempDir(), "messages.sqlite"), "telegram")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	row.ChatJID, row.ID, row.Timestamp = "c", "1", 10
+	if _, err := s.Put(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Edit(ctx, "c", "1", "see you Friday", "", 20); err != nil {
+		t.Fatal(err)
+	}
+	if m, _, _ := s.Get(ctx, "c", "1"); m.Text != "Invitation.pdf" || m.Caption != "see you Friday" || m.HTML != "" {
+		t.Fatalf("edited document: %+v", m)
+	}
+	if _, err := s.Delete(ctx, "c", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if m, _, _ := s.Get(ctx, "c", "1"); m.Text != "" || m.Caption != "" {
+		t.Fatalf("delete kept the words: %+v", m)
+	}
+}
+
 // A bridge-2 store gains the column on open and keeps its rows.
 func TestHTMLColumnMigratesABridge2Store(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "messages.sqlite")
@@ -97,7 +139,7 @@ func TestHTMLColumnMigratesABridge2Store(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, q := range []string{`ALTER TABLE message DROP COLUMN html`, `UPDATE meta SET value='bridge-2' WHERE key='schema_version'`} {
+	for _, q := range []string{`ALTER TABLE message DROP COLUMN html`, `ALTER TABLE message DROP COLUMN caption`, `UPDATE meta SET value='bridge-2' WHERE key='schema_version'`} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatal(err)
 		}
@@ -114,7 +156,7 @@ func TestHTMLColumnMigratesABridge2Store(t *testing.T) {
 	}
 	var version string
 	_ = s.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version)
-	if version != "bridge-3" {
+	if version != "bridge-4" {
 		t.Fatalf("schema %q", version)
 	}
 }

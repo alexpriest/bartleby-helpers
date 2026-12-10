@@ -301,13 +301,21 @@ func (a *Adapter) messageRow(ctx context.Context, key networkid.PortalKey, evtTy
 	return m
 }
 
+// words is what a person wrote in the message: a document's caption, anything else's text.
+func (m *Message) words() string {
+	if m.Kind == "document" {
+		return m.Caption
+	}
+	return m.Text
+}
+
 // formattedBody is the connector's HTML for a text, notice or caption whose plain body is what
-// m.Text holds, so the two always describe the same words. Anything else stores none.
+// m's words are, so the two always describe the same words. Anything else stores none.
 func formattedBody(m *Message, c *event.MessageEventContent, caption string) string {
 	if c.Format != event.FormatHTML || c.FormattedBody == "" || c.MsgType == event.MsgEmote {
 		return ""
 	}
-	if m.Text == "" || (m.Text != c.Body && m.Text != caption) {
+	if words := m.words(); words == "" || (words != c.Body && words != caption) {
 		return ""
 	}
 	return c.FormattedBody
@@ -355,6 +363,7 @@ func (a *Adapter) summarizeInto(m *Message, evtType event.Type, c *event.Message
 		if m.Text == "" {
 			m.Text = c.Body
 		}
+		m.Caption = caption
 	case c.MsgType == event.MsgLocation:
 		m.Kind, m.Text = "location", c.Body
 		if m.Text == "" {
@@ -452,7 +461,7 @@ func (a *Adapter) handleSend(ctx context.Context, in *localIntent, roomID id.Roo
 		if at <= 0 {
 			at = time.Now().UnixMilli()
 		}
-		if found, err := a.store.Edit(ctx, chat, row, probe.Text, probe.HTML, at); err != nil {
+		if found, err := a.store.Edit(ctx, chat, row, probe.words(), probe.HTML, at); err != nil {
 			return "", err
 		} else if found {
 			a.out.Emit(map[string]any{"event": "edit", "chat": chat, "id": row})

@@ -2,7 +2,7 @@
 
 The source of the helper programs that ship inside Bartleby.app (`Contents/Helpers/`), published
 automatically with each release. This copy matches **Bartleby 0.8.1 (build 174)**, app commit
-`359d9b3c`.
+`22b9e9c9`.
 
 Each helper is a separate program. The Mac app starts it as a child process and talks to it only
 over stdin/stdout (NDJSON) and the SQLite files it writes. The app itself is not part of this
@@ -12,6 +12,14 @@ repository.
 | --- | --- | --- |
 | `network-bridge/` (`bartleby-bridge`) | Telegram, Signal, Bluesky, Messenger, Instagram, LinkedIn and X, built on the mautrix bridgev2 connectors | AGPL-3.0 |
 | `whatsapp-helper/` (`bartleby-wa`) | WhatsApp as a linked device, built on whatsmeow | GPL-3.0 (via go.mau.fi/libsignal) |
+
+## What the app itself promises
+
+`app-trust/` is a slice of the Mac app's own source, published to be read: the list of every
+place on your Mac the app touches (`ProtectedPaths`), the record of every network request it
+makes (`NetworkLedger`), the promises on its first setup screen (`TrustClaims`), and the tests
+that fail the build when the code stops matching them. It does not build by itself, and no licence
+is granted for it. The rest of the app is not published.
 
 ## Building
 

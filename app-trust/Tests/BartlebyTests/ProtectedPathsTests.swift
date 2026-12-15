@@ -32,7 +32,7 @@ func trustLiterals(_ source: String) throws -> [(value: String, offset: Int)] {
             "UI/AttachmentFileSaver.swift": ["Library/Messages"],
             // Tilde-prefix recognition, not a filesystem location.
             "Trust/ProtectedPaths.swift": ["~/"],
-            // Remove Bartleby's Data: the roots of the three disclosed folders it moves to the Trash.
+            // Remove Bartleby's Data: the parent paths used to construct the disclosed folders it moves to the Trash.
             "Trust/BartlebyDataRemoval.swift": ["Library/Application Support", "Library/Group Containers"],
             // Shortens a path for the bug-report diagnostics the person reads before sending.
             "Feedback/FeedbackDiagnostics.swift": ["~/"],
@@ -46,9 +46,10 @@ func trustLiterals(_ source: String) throws -> [(value: String, offset: Int)] {
             ]
         ]
         // Files that name the home directory only to compare a path against it, and read nothing.
-        // ANT-988: the onboarding asks whether this copy runs from ~/Applications.
+        // ANT-1250: LaunchLocation asks whether this copy runs from ~/Applications, and on a Move
+        // press copies the app itself there when /Applications can't be written. It reads nothing.
         // FeedbackDiagnostics shortens the watcher's path to `~` for the report.
-        let comparesOnly: Set = ["Onboarding/OnboardingEnvironment.swift", "Feedback/FeedbackDiagnostics.swift"]
+        let comparesOnly: Set = ["Onboarding/LaunchLocation.swift", "Feedback/FeedbackDiagnostics.swift"]
         for file in try trustSourceFiles() {
             let source = try String(contentsOf: file, encoding: .utf8)
             let relative = file.path.replacingOccurrences(of: trustRepositoryRoot.path + "/Sources/Bartleby/", with: "")

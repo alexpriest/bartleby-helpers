@@ -15,7 +15,9 @@ struct BartlebyDataRemovalTests {
         try withHome { home in
             let plan = BartlebyDataRemoval.locations(home: home, variant: .production)
             let relative = plan.map { $0.path.replacingOccurrences(of: home.path + "/", with: "~/") }
-            #expect(relative == ["~/Library/Application Support/Bartleby", "~/Library/Caches/Bartleby",
+            #expect(relative == ["~/Library/Application Support/Bartleby",
+                                 "~/Library/Group Containers/63TCYJ3UQJ.app.bartleby/Bartleby",
+                                 "~/Library/Caches/Bartleby",
                                  "~/Library/Group Containers/63TCYJ3UQJ.app.bartleby/Share Inbox"])
             for entry in ProtectedPaths.entries where !entry.readOnly &&
                 ["~/Library/Application Support/Bartleby/", "~/Library/Caches/Bartleby/"]
@@ -30,7 +32,8 @@ struct BartlebyDataRemovalTests {
     @Test func refusesUnsafeLocations() throws {
         try withHome { home in
             let paths = ["Library/Messages", "Downloads", "Library/Caches/Messages",
-                         "Library/Application Support/AddressBook"]
+                         "Library/Application Support/AddressBook",
+                         "Library/Group Containers/63TCYJ3UQJ.app.bartleby"]
             let urls = paths.map { home.appendingPathComponent($0, isDirectory: true) }
             for url in urls {
                 try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)

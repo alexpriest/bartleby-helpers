@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+
 	"fmt"
 	"sort"
 
@@ -24,6 +26,9 @@ type Network struct {
 	// Alex, 2026-11-30: "all of them should be as simple and rock solid as possible". Nil
 	// offers every flow the connector has (the test connector).
 	LoginFlows []string
+	// MarkUnread sets or clears "mark as unread" on the person's own account for a connector that
+	// has no bridgev2.MarkedUnreadHandlingNetworkAPI of its own. Nil means the network cannot.
+	MarkUnread func(ctx context.Context, client bridgev2.NetworkAPI, portal *bridgev2.Portal, unread bool) error
 }
 
 // offeredFlows filters the connector's flows to the ones this network offers.

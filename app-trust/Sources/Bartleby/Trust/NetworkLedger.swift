@@ -86,9 +86,7 @@ struct NetworkLedgerEntry: Codable, Equatable, Identifiable, Sendable {
 @MainActor
 final class NetworkLedger: ObservableObject {
     /// The variant's own folder: Bartleby Dev must never read or write the real app's files.
-    static let shared = NetworkLedger(directory: BartlebyVariant.current.applicationSupportDirectory(
-        in: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-    ))
+    static let shared = NetworkLedger(directory: BartlebyDataLocation.directory)
 
     @Published private(set) var entries: [NetworkLedgerEntry]
     private let fileURL: URL

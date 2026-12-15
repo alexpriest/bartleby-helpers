@@ -2,6 +2,11 @@ import BartlebyShareInbox
 import Foundation
 
 enum BartlebyDataRemoval {
+    static func removeAll(home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                          trash: (URL) throws -> Void) -> [URL] {
+        remove(locations: locations(home: home, variant: .current), home: home, trash: trash)
+    }
+
     static func locations(home: URL, variant: BartlebyVariant) -> [URL] {
         let support = home.appendingPathComponent("Library/Application Support", isDirectory: true)
         let local = variant.applicationSupportDirectory(in: support)
@@ -10,7 +15,8 @@ enum BartlebyDataRemoval {
         let cacheFile = home.appendingPathComponent(String(VoiceNoteTranscriptCache.fileLocation.dropFirst(2)))
         let container = home.appendingPathComponent("Library/Group Containers", isDirectory: true)
             .appendingPathComponent(ShareInbox.appGroupIdentifier, isDirectory: true)
-        return [local, cacheFile.deletingLastPathComponent(),
+        return [local, container.appendingPathComponent("Bartleby", isDirectory: true),
+                cacheFile.deletingLastPathComponent(),
                 container.appendingPathComponent("Share Inbox", isDirectory: true)]
     }
 

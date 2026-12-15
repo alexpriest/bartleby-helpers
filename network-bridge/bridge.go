@@ -842,6 +842,15 @@ func (h *Helper) markRead(ctx context.Context, login *bridgev2.UserLogin, portal
 	if err := rr.HandleMatrixReadReceipt(ctx, evt); err != nil {
 		return failure(cmd.ID, err.Error())
 	}
+	// A read receipt doesn't clear "mark as unread" on Telegram or LinkedIn; their apps clear the
+	// flag themselves when the chat is opened, so this does too, for a chat it knows is marked.
+	if rs, err := h.store.ReadState(ctx, chat); err == nil && rs.MarkedUnread {
+		if set, ok := h.markedUnreadSetter(login); ok {
+			if err := set(ctx, portal, false); err != nil {
+				h.out.Error(cmd.ID, "marked read, but still marked unread there: "+err.Error())
+			}
+		}
+	}
 	up.LastRead = evt.ReadUpTo
 	if err := h.br.DB.UserPortal.Put(ctx, up); err != nil {
 		h.out.Error(cmd.ID, "marked read, but not recorded: "+err.Error())
@@ -858,22 +867,37 @@ func (h *Helper) markRead(ctx context.Context, login *bridgev2.UserLogin, portal
 	return r
 }
 
+// markedUnreadSetter is how this login sets or clears "mark as unread", if it can.
+func (h *Helper) markedUnreadSetter(login *bridgev2.UserLogin) (func(context.Context, *bridgev2.Portal, bool) error, bool) {
+	if mu, ok := login.Client.(bridgev2.MarkedUnreadHandlingNetworkAPI); ok {
+		return func(ctx context.Context, portal *bridgev2.Portal, unread bool) error {
+			return mu.HandleMarkedUnread(ctx, &bridgev2.MatrixMarkedUnread{
+				MatrixEventBase: bridgev2.MatrixEventBase[*event.MarkedUnreadEventContent]{
+					Portal: portal, Content: &event.MarkedUnreadEventContent{Unread: unread},
+				},
+			})
+		}, true
+	}
+	if h.network != nil && h.network.MarkUnread != nil {
+		return func(ctx context.Context, portal *bridgev2.Portal, unread bool) error {
+			return h.network.MarkUnread(ctx, login.Client, portal, unread)
+		}, true
+	}
+	return nil, false
+}
+
 // readBackLimit bounds how far back a first mark reaches.
 const readBackLimit = 30 * 24 * time.Hour
 
 // markUnread sets "mark as unread" on the person's own account, which the people in the chat
-// never see. Of the bridged networks only LinkedIn's connector takes it; the rest answer
-// unsupported.
+// never see. LinkedIn's connector takes it itself and Telegram's through the network's own hook
+// (net_telegram.go); the rest answer unsupported.
 func (h *Helper) markUnread(ctx context.Context, login *bridgev2.UserLogin, portal *bridgev2.Portal, cmd Command) map[string]any {
-	mu, ok := login.Client.(bridgev2.MarkedUnreadHandlingNetworkAPI)
+	set, ok := h.markedUnreadSetter(login)
 	if !ok {
 		return failure(cmd.ID, errUnsupported)
 	}
-	content := &event.MarkedUnreadEventContent{Unread: true}
-	err := mu.HandleMarkedUnread(ctx, &bridgev2.MatrixMarkedUnread{
-		MatrixEventBase: bridgev2.MatrixEventBase[*event.MarkedUnreadEventContent]{Portal: portal, Content: content},
-	})
-	if err != nil {
+	if err := set(ctx, portal, true); err != nil {
 		return failure(cmd.ID, err.Error())
 	}
 	chat := chatJID(portal.PortalKey)

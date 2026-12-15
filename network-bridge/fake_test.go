@@ -24,6 +24,10 @@ type fakeConnector struct {
 
 	// minimal makes logins whose client supports nothing but plain sends.
 	minimal bool
+	// takesMarkedUnread gives the client bridgev2's "mark as unread" handler, as LinkedIn's has.
+	takesMarkedUnread bool
+	// markedUnread records each HandleMarkedUnread, true for set and false for clear.
+	markedUnread []bool
 
 	mu       sync.Mutex
 	clients  []*fakeClient
@@ -83,11 +87,32 @@ func (f *fakeConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserL
 	f.mu.Lock()
 	f.clients = append(f.clients, base)
 	f.mu.Unlock()
-	if f.minimal {
+	switch {
+	case f.minimal:
 		login.Client = base
-	} else {
+	case f.takesMarkedUnread:
+		login.Client = &markedUnreadClient{fullClient: &fullClient{fakeClient: base}}
+	default:
 		login.Client = &fullClient{fakeClient: base}
 	}
+	return nil
+}
+
+func (f *fakeConnector) markedUnreadCalls() []bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]bool(nil), f.markedUnread...)
+}
+
+// markedUnreadClient is a full client that also takes "mark as unread".
+type markedUnreadClient struct{ *fullClient }
+
+var _ bridgev2.MarkedUnreadHandlingNetworkAPI = (*markedUnreadClient)(nil)
+
+func (c *markedUnreadClient) HandleMarkedUnread(ctx context.Context, msg *bridgev2.MatrixMarkedUnread) error {
+	c.f.mu.Lock()
+	c.f.markedUnread = append(c.f.markedUnread, msg.Content.Unread)
+	c.f.mu.Unlock()
 	return nil
 }
 

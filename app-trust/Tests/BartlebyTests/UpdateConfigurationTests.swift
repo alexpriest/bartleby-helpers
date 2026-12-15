@@ -96,8 +96,9 @@ struct UpdateConfigurationTests {
     /// key Sparkle waits to ask on a later launch, and a tester who opened 0.6.3 once and left it
     /// running for three weeks never checked at all. See docs/usage-ping-spec.md.
     @Test func automaticChecksAreOnFromTheFirstLaunch() throws {
-        #expect(try Self.shippedInfoPlist()["SUEnableAutomaticChecks"] as? Bool == true)
-        #expect(try Self.shippedInfoPlist()["SUScheduledCheckInterval"] as? Int == 86400)
+        let plist = try Self.shippedInfoPlist()
+        #expect(plist["SUEnableAutomaticChecks"] as? Bool == true)
+        #expect(plist["SUScheduledCheckInterval"] as? Int == 86400)
     }
 
     /// Build 93 is a local WhatsApp build that never shipped, and it is the number Sparkle compares.

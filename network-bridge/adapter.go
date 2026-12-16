@@ -222,6 +222,9 @@ func (a *Adapter) BatchSend(ctx context.Context, roomID id.RoomID, req *mautrix.
 			}
 			m := a.messageRow(ctx, key, evt.Type, &evt.Content, extra.MessageMeta, extra.PartIndex == 0, fromMe)
 			isNew, err = a.store.Put(ctx, m)
+			if err == nil {
+				a.keepGallery(m.ChatJID, m.ID, m.gallery)
+			}
 			if m.Timestamp > newest {
 				newest = m.Timestamp
 			}
@@ -293,6 +296,7 @@ func (a *Adapter) messageRow(ctx context.Context, key networkid.PortalKey, evtTy
 	switch parsed := content.Parsed.(type) {
 	case *event.MessageEventContent:
 		a.summarizeInto(&m, evtType, parsed)
+		m.gallery = galleryFrom(content)
 	case *event.PollStartEventContent:
 		m.Kind, m.Text = "poll", parsed.PollStart.Question.GetText()
 	default:
@@ -477,8 +481,12 @@ func (a *Adapter) handleSend(ctx context.Context, in *localIntent, roomID id.Roo
 		return "", err
 	}
 	if isNew {
+		if a.refreshLabel(ctx, key) {
+			a.emitChat(ctx, chat)
+		}
 		a.out.Emit(map[string]any{"event": "message", "message": m})
 	}
+	a.keepGallery(m.ChatJID, m.ID, m.gallery)
 	return a.GenerateDeterministicEventID(roomID, key, extra.MessageMeta.ID, extra.MessageMeta.PartID), nil
 }
 
@@ -529,6 +537,7 @@ func (a *Adapter) createRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (i
 	info := ChatInfo{JID: chatJID(key), IsGroup: !req.IsDirect}
 	var avatar id.ContentURIString
 	var request bool
+	var label string
 	for _, st := range req.InitialState {
 		switch c := st.Content.Parsed.(type) {
 		case *event.BridgeEventContent:
@@ -544,12 +553,16 @@ func (a *Adapter) createRoom(ctx context.Context, req *mautrix.ReqCreateRoom) (i
 			info.IsGroup = portal.RoomType != database.RoomTypeDM
 			info.OtherUser = string(portal.OtherUserID)
 			request = portal.MessageRequest
+			label = chatLabelFor(a.store.network, portal.Metadata)
 			if info.Name == "" {
 				info.Name = portal.Name
 			}
 		}
 	}
 	if err := a.store.UpsertChat(ctx, info); err != nil {
+		return "", err
+	}
+	if _, err := a.store.SetChatLabel(ctx, info.JID, label); err != nil {
 		return "", err
 	}
 	if err := a.store.SetMessageRequest(ctx, info.JID, request); err != nil {
@@ -586,6 +599,9 @@ func (a *Adapter) handleState(ctx context.Context, roomID id.RoomID, evtType eve
 		return
 	}
 	jid := chatJID(key)
+	if a.refreshLabel(ctx, key) {
+		a.emitChat(ctx, jid)
+	}
 	switch c := content.Parsed.(type) {
 	case *event.BridgeEventContent:
 		if evtType == event.StateBridge || evtType == event.StateHalfShotBridge {

@@ -56,8 +56,9 @@ import Testing
 
     @Test func everyNetworkCallSiteRecordsItsRequest() throws {
         // Six app-wide kinds, nine chat networks (WhatsApp and the eight bridge networks), and
-        // the sign-in window those networks open (docs/network-bridge-spec.md).
-        #expect(NetworkPurpose.allCases.count == 15)
+        // the sign-in window those networks open (docs/network-bridge-spec.md), and Settings → Calendar's
+        // Google and Zoom (docs/calendar-accounts-spec.md).
+        #expect(NetworkPurpose.allCases.count == 17)
         // These files only construct the injected transport; the transport records at issue time.
         let exemptions: [String: String] = [
             "Sources/Bartleby/BartlebyStore.swift": "Supplies the default usage transport.",

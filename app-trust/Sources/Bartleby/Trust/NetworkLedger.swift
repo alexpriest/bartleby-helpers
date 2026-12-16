@@ -7,6 +7,8 @@ enum NetworkPurpose: String, Codable, CaseIterable, Sendable {
     // window some of them need. Raw values are persisted in the ledger file: never rename one.
     case telegram, signal, messenger, instagram, discord, linkedIn, x, networkSignIn
     case bluesky
+    // Settings → Calendar's accounts (docs/calendar-accounts-spec.md): only after a Sign in press.
+    case googleCalendar, zoom
 
     var title: String {
         switch self {
@@ -25,6 +27,8 @@ enum NetworkPurpose: String, Codable, CaseIterable, Sendable {
         case .linkedIn: "LinkedIn"
         case .x: "X"
         case .networkSignIn: "Network sign-in"
+        case .googleCalendar: "Google Calendar"
+        case .zoom: "Zoom"
         }
     }
 
@@ -45,6 +49,8 @@ enum NetworkPurpose: String, Codable, CaseIterable, Sendable {
         case .linkedIn: Self.chatNetworkSummary("LinkedIn")
         case .x: Self.chatNetworkSummary("X", encryption: "X Chat messages stay end-to-end encrypted.")
         case .networkSignIn: "Only while you sign in to a network: that network's own sign-in page, in a private window whose cookies go to that network's helper and are then discarded."
+        case .googleCalendar: "Only if you sign in to Google in Settings › Calendar: an event you add with a Meet link or an invite, its title, time, notes and the person's email, sent to your Google Calendar."
+        case .zoom: "Only if you sign in to Zoom in Settings › Calendar: the title and time of an event you add with a Zoom link, to make that link."
         }
     }
 
@@ -52,7 +58,7 @@ enum NetworkPurpose: String, Codable, CaseIterable, Sendable {
     var isChatNetwork: Bool {
         switch self {
         case .whatsApp, .telegram, .signal, .bluesky, .messenger, .instagram, .discord, .linkedIn, .x: true
-        case .linkPreview, .feedback, .updateCheck, .updateDownload, .usagePing, .networkSignIn: false
+        case .linkPreview, .feedback, .updateCheck, .updateDownload, .usagePing, .networkSignIn, .googleCalendar, .zoom: false
         }
     }
 
@@ -62,7 +68,15 @@ enum NetworkPurpose: String, Codable, CaseIterable, Sendable {
     static var chatNetworks: [NetworkPurpose] { allCases.filter { $0.isChatNetwork && $0.ships } }
 
     /// Whether this build makes the call at all.
-    var ships: Bool { self != .discord || BartlebyFeatures.discordEnabled }
+    var ships: Bool {
+        switch self {
+        case .discord: BartlebyFeatures.discordEnabled
+        // Only once this build carries the provider's client ID (CalendarOAuthProvider).
+        case .googleCalendar: CalendarAccountService.google.isAvailable
+        case .zoom: CalendarAccountService.zoom.isAvailable
+        default: true
+        }
+    }
 
     /// What a bridge helper does once connected, unprompted (docs/network-bridge-spec.md, "What it
     /// does do unprompted"). End-to-end encryption is named only where it is true.

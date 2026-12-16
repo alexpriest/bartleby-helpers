@@ -173,6 +173,12 @@ func (m *MetaClient) makeMinimalChatInfo(threadID int64, threadType table.Thread
 				// Don't trust changing more specific group types into the generic type
 				return
 			}
+			// Bartleby: Facebook flips a Marketplace thread between 5, 2 and 0 from one update to
+			// the next; once it has said Marketplace, the generic types do not take it back.
+			if meta.ThreadType == table.MARKETPLACE &&
+				(threadType == table.GROUP_THREAD || threadType == table.UNKNOWN_THREAD_TYPE) {
+				return
+			}
 			if meta.ThreadType != threadType && !meta.ThreadType.IsWhatsApp() {
 				meta.ThreadType = threadType
 				changed = true

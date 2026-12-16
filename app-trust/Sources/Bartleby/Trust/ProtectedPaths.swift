@@ -49,6 +49,8 @@ enum ProtectedPaths {
               purpose: "Copy inbox state from an earlier Relay installation."),
         Entry(pathPattern: "~/Library/Mobile Documents/com~apple~CloudDocs/Bartleby/sync/", readOnly: false,
               purpose: "Sync inbox state through the default iCloud folder when sync is enabled."),
+        Entry(pathPattern: "A Markdown file you choose", readOnly: false,
+              purpose: "Append messages you send to your vault file."),
         Entry(pathPattern: "Chosen sync folder", readOnly: false,
               purpose: "Read and write inbox state in the sync folder you choose."),
         Entry(pathPattern: "~/Library/Group Containers/63TCYJ3UQJ.app.bartleby/", readOnly: false,

@@ -17,3 +17,9 @@ go test -tags bridge_messenger -run TestMetaE2EERegistrationNeverFetchesICDC .
 ```sh
 go test go.mau.fi/mautrix-meta/pkg/msgconv/igconv
 ```
+
+3. Bartleby's own (2026-12-16): a shared carousel post keeps its whole gallery. `fetchXMAMedia` already fetches the post, whose response lists every item, and used to keep only the shared one. `igconv.GalleryOf` lists them all, and the converted part carries them under `com.bartleby.gallery` (`igconv/gallery.go`). The bridge adapter downloads them beside the message. `igconv.FetchGallery` asks for a post by its shortcode, for shares that arrived before this patch. No extra request is made for a new share.
+
+```sh
+go test go.mau.fi/mautrix-meta/pkg/msgconv/igconv
+```

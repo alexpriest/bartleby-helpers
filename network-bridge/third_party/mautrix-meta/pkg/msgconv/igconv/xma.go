@@ -378,6 +378,8 @@ func (mc *MessageConverter) fetchXMAMedia(
 		return nil, "empty response", fmt.Errorf("no items found in XMA media fetch response")
 	}
 	targetItem := resp.Items[0]
+	// Bartleby patch 3: keep every item of a shared carousel, not just the shared one.
+	gallery := GalleryOf(targetItem, carouselMediaID)
 	if carouselMediaID != "" {
 		for _, subitem := range targetItem.CarouselMedia {
 			if strings.Contains(subitem.ID, carouselMediaID) {
@@ -386,11 +388,15 @@ func (mc *MessageConverter) fetchXMAMedia(
 			}
 		}
 	}
-	return mc.wrapXMAItem(ctx, targetItem, targetURL.String(), baseContent, baseDirectMediaMeta, &mediadl.MediaRefreshMeta{
+	part, status, err := mc.wrapXMAItem(ctx, targetItem, targetURL.String(), baseContent, baseDirectMediaMeta, &mediadl.MediaRefreshMeta{
 		XMATargetID:     targetID,
 		XMAShortcode:    mediaShortcode,
 		CarouselMediaID: carouselMediaID,
 	})
+	if err == nil && gallery != nil {
+		part.Extra[GalleryExtraKey] = gallery
+	}
+	return part, status, err
 }
 
 func (mc *MessageConverter) wrapXMAItem(

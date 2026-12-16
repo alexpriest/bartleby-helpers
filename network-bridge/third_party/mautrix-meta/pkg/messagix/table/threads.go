@@ -793,3 +793,13 @@ type LSDisableSyncForSyncGroup struct {
 
 	Unrecognized map[int]any `json:",omitempty"`
 }
+
+// LSLazyThreadForcedFetch is Facebook asking the client to fetch a thread it only knows the key
+// of. Bartleby, 2026-12-16: new Marketplace inquiries arrive as an empty thread plus this, and
+// nothing else, so without it they never got their messages. Observed data: [thread key, 1].
+type LSLazyThreadForcedFetch struct {
+	ThreadKey int64 `index:"0" json:",omitempty"`
+	Unknown1  int64 `index:"1" json:",omitempty"`
+
+	Unrecognized map[int]any `json:",omitempty"`
+}

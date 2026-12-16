@@ -76,6 +76,7 @@ func (m *MetaClient) handleMetaEvent(ctx context.Context, rawEvt any) {
 	switch evt := rawEvt.(type) {
 	case *table.LSTable:
 		log.Trace().Any("table", evt).Msg("Got new event")
+		m.handleForcedFetches(evt)
 		for _, rng := range evt.LSInsertNewMessageRange {
 			log.Debug().Any("message_range", rng).Msg("Message range in publish response")
 		}
@@ -92,8 +93,10 @@ func (m *MetaClient) handleMetaEvent(ctx context.Context, rawEvt any) {
 		m.sendBridgeState(m.metaState)
 		if tbl := m.initialTable.Swap(nil); tbl != nil {
 			log.Debug().Msg("Handling cached initial table")
+			m.handleForcedFetches(tbl)
 			m.parseAndQueueTable(ctx, tbl, true)
 		}
+		go m.requestEmptyThreads(ctx)
 		// Start thread backfill in background after initial sync
 		go func() {
 			if err := m.StartThreadBackfill(ctx); err != nil {

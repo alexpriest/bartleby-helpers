@@ -173,6 +173,8 @@ type LSTable struct {
 	LSDeleteMessageRequest                           []*LSDeleteMessageRequest                           `json:",omitempty"`
 	LSFillDeanonCacheForE2EEThread                   []*LSFillDeanonCacheForE2EEThread                   `json:",omitempty"`
 	LSDisableSyncForSyncGroup                        []*LSDisableSyncForSyncGroup                        `json:",omitempty"`
+	// Bartleby: Facebook's "go fetch this thread" signal, sent for new Marketplace inquiries.
+	LSLazyThreadForcedFetch []*LSLazyThreadForcedFetch `json:",omitempty"`
 }
 
 func (t *LSTable) NonNilFields() (fields []string) {
@@ -351,6 +353,7 @@ var SPTable = map[string]string{
 	"deleteMessageRequest":                           "LSDeleteMessageRequest",
 	"fillDeanonCacheForE2EEThread":                   "LSFillDeanonCacheForE2EEThread",
 	"disableSyncForSyncGroup":                        "LSDisableSyncForSyncGroup",
+	"lazyThreadForcedFetch":                          "LSLazyThreadForcedFetch",
 }
 
 func SPToDepMap(sp []string) map[string]string {

@@ -84,7 +84,7 @@ func OpenMessageStore(path, network string) (*MessageStore, error) {
 		return nil, fmt.Errorf("open message store: %w", err)
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(bridgeSchema); err != nil {
+	if _, err := db.Exec(bridgeSchema + gallerySchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("create message schema: %w", err)
 	}
@@ -108,6 +108,10 @@ func OpenMessageStore(path, network string) (*MessageStore, error) {
 		}
 	}
 	if err := migrateRequests(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := migrateLabel(db); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -140,6 +144,8 @@ type Message struct {
 	// Caption is what was written with a document, whose Text is its file name. Every other
 	// kind's caption is its Text.
 	Caption string `json:"caption,omitempty"`
+	// gallery is a shared carousel's items, downloaded after the row is stored (gallery.go).
+	gallery []GalleryRef
 }
 
 // Put inserts or replaces a message and moves its chat's last_message_at forward, never back.
@@ -425,6 +431,8 @@ type Chat struct {
 	AvatarPath     string `json:"avatar_path,omitempty"`
 	OtherUser      string `json:"other_user,omitempty"`
 	MessageRequest bool   `json:"message_request"`
+	// Label is the chat's kind, "marketplace" for a Facebook Marketplace thread, or "".
+	Label string `json:"label,omitempty"`
 }
 
 // Chats lists chats newest first. A one-to-one chat with no name of its own falls back to the
@@ -432,7 +440,7 @@ type Chat struct {
 func (s *MessageStore) Chats(ctx context.Context, limit int) ([]Chat, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT chat.jid, COALESCE(NULLIF(chat.name, ''), contact.push_name, ''), chat.is_group, chat.last_message_at,
-			chat.read_through, chat.marked_unread, chat.muted_until, chat.avatar_path, chat.other_user, chat.message_request
+			chat.read_through, chat.marked_unread, chat.muted_until, chat.avatar_path, chat.other_user, chat.message_request, chat.label
 		FROM chat LEFT JOIN contact ON contact.jid = chat.other_user AND chat.other_user != ''
 		WHERE NOT EXISTS (SELECT 1 FROM left_group WHERE left_group.jid = chat.jid)
 		ORDER BY chat.last_message_at DESC LIMIT ?`, limit)
@@ -445,7 +453,7 @@ func (s *MessageStore) Chats(ctx context.Context, limit int) ([]Chat, error) {
 		var c Chat
 		var group, unread int
 		if err := rows.Scan(&c.JID, &c.Name, &group, &c.LastMessageAt, &c.ReadThrough, &unread, &c.MutedUntil,
-			&c.AvatarPath, &c.OtherUser, &c.MessageRequest); err != nil {
+			&c.AvatarPath, &c.OtherUser, &c.MessageRequest, &c.Label); err != nil {
 			return nil, err
 		}
 		c.IsGroup, c.MarkedUnread = group != 0, unread != 0

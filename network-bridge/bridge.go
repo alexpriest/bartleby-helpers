@@ -178,6 +178,10 @@ func Open(ctx context.Context, n *Network, dir string, secrets Secrets, history 
 		h.Close()
 		return nil, err
 	}
+	if err := h.adapter.syncLabels(ctx); err != nil {
+		h.Close()
+		return nil, err
+	}
 
 	h.user, err = h.br.GetUserByMXID(ctx, localUserMXID)
 	if err != nil {
@@ -362,6 +366,8 @@ func (h *Helper) run(ctx context.Context, cmd Command) map[string]any {
 	case "login_cancel":
 		h.cancelLogin()
 		return result(cmd.ID, true)
+	case "gallery":
+		return h.gallery(ctx, cmd)
 	case "send", "send_file", "react", "edit", "unsend", "mark_read", "mark_unread", "accept", "report_spam", "leave_group":
 		if h.unavailable != "" {
 			return failure(cmd.ID, "login unavailable: "+h.unavailable)

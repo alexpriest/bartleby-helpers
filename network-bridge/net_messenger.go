@@ -4,6 +4,8 @@ package main
 
 import (
 	"go.mau.fi/mautrix-meta/pkg/connector"
+	"go.mau.fi/mautrix-meta/pkg/messagix/table"
+	"go.mau.fi/mautrix-meta/pkg/metaid"
 	"maunium.net/go/mautrix/bridgev2"
 )
 
@@ -22,5 +24,15 @@ func init() {
 			setPath(cfg, false, "marketplace_space")
 			setPath(cfg, false, "e2ee_backfill")
 		},
+		ChatLabel: messengerChatLabel,
 	})
+}
+
+// messengerChatLabel marks Facebook Marketplace threads (Meta thread type 5), so the app can tag
+// and filter them. Alex, 2026-12-16: Marketplace buying and selling is "a huge use case".
+func messengerChatLabel(metadata any) string {
+	if meta, ok := metadata.(*metaid.PortalMetadata); ok && meta.ThreadType == table.MARKETPLACE {
+		return "marketplace"
+	}
+	return ""
 }

@@ -29,6 +29,22 @@ type Network struct {
 	// MarkUnread sets or clears "mark as unread" on the person's own account for a connector that
 	// has no bridgev2.MarkedUnreadHandlingNetworkAPI of its own. Nil means the network cannot.
 	MarkUnread func(ctx context.Context, client bridgev2.NetworkAPI, portal *bridgev2.Portal, unread bool) error
+	// FetchGallery asks the network for every item of a shared post, by the post's address, for
+	// a share stored before its gallery was kept. errNotGallery means the post has one item. Nil
+	// means the network has no galleries.
+	FetchGallery func(ctx context.Context, client bridgev2.NetworkAPI, postURL string) ([]GalleryRef, error)
+	// ChatLabel names what kind of chat a portal is, from the connector's portal metadata, for a
+	// network that has kinds the app shows: today only "marketplace" (Messenger). "" is an
+	// ordinary chat. Nil means the network has none.
+	ChatLabel func(metadata any) string
+}
+
+// chatLabelFor is the registered network's label for a portal, or "".
+func chatLabelFor(network string, metadata any) string {
+	if n := networks[network]; n != nil && n.ChatLabel != nil && metadata != nil {
+		return n.ChatLabel(metadata)
+	}
+	return ""
 }
 
 // offeredFlows filters the connector's flows to the ones this network offers.
